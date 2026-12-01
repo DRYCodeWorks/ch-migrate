@@ -428,10 +428,11 @@ def _check_new_options(options: NewOptions) -> None:
 
 def _create_sql_first_migration(migration_path: Path, options: NewOptions) -> None:
     from ch_migrate.authoring import read_revision_header, render_revision, write_sql_files
+    from ch_migrate.revision_files import write_revision
 
     header = read_revision_header(migration_path)
     files = write_sql_files(Path.cwd() / "migrations" / "sql", header, options)
-    migration_path.write_text(render_revision(header, files, options.irreversible_reason))
+    write_revision(migration_path, render_revision(header, files, options.irreversible_reason))
     ui.success(f"Created migration {header.revision[:8]}  {header.message}")
     ui.detail(f"migrations/sql/{files.upgrade}")
     if files.downgrade:

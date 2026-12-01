@@ -20,6 +20,7 @@ import click
 
 from ch_migrate import ui
 from ch_migrate.config import get_env_config
+from ch_migrate.revision_files import discard_revision_bytecode
 from ch_migrate.sql import clean_database_error
 
 _LOG_LINE = re.compile(r"^(?P<level>[A-Z]+)\s+\[(?P<logger>[^\]]+)\]\s?(?P<message>.*)$")
@@ -37,6 +38,7 @@ def run_migrations(environment: str, args: list[str], *, verbose: bool) -> int:
     Returns Alembic's exit status.
     """
     progress = _Progress()
+    discard_revision_bytecode(Path.cwd() / "migrations" / "versions")
     command = [sys.executable, "-m", "alembic", *args]
     with subprocess.Popen(
         command,

@@ -8,6 +8,8 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
 
+from ch_migrate.revision_files import write_revision
+
 DownRevisions = tuple[str, ...]
 _MISSING = object()
 
@@ -305,4 +307,4 @@ def apply_rebase(changes: list[RebaseChange]) -> None:
             change.old_down_revision,
             change.new_down_revision,
         )
-        change.migration.path.write_text(new_content)
+        write_revision(change.migration.path, new_content)

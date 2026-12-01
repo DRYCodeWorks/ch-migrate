@@ -7,6 +7,8 @@ from datetime import datetime
 from pathlib import Path
 from typing import Any
 
+from ch_migrate.revision_files import write_revision
+
 
 def fetch_current_ddl(env_config: dict[str, Any], table_name: str) -> str | None:
     """Fetch current CREATE TABLE statement from the live database.
@@ -246,4 +248,4 @@ def rewrite_migration_file(
         sql_path=sql_path,
         dict_names=dict_names,
     )
-    migration_path.write_text(new_content)
+    write_revision(migration_path, new_content)

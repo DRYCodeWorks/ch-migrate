@@ -21,6 +21,7 @@ from alembic import command
 from alembic.config import Config
 
 from ch_migrate import ui
+from ch_migrate.revision_files import discard_revision_bytecode
 from ch_migrate.runner import (
     _RUNNING,
     _SELF_DESCRIBING,
@@ -63,6 +64,7 @@ def run_upgrade(upgrade: Upgrade) -> int:
     # Project helpers intentionally read these during migration execution only.
     saved = {name: os.environ.get(name) for name in ("CH_DATABASE", "CH_CLUSTER")}
     try:
+        discard_revision_bytecode(Path.cwd() / "migrations" / "versions")
         with _restored_loggers("alembic", "ch_migrate"):
             command.upgrade(config, upgrade.revision)
     except KeyboardInterrupt:
