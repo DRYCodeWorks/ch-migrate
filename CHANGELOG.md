@@ -2,6 +2,23 @@
 
 Changes are recorded in [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) format.
 
+## [0.9.1]
+
+### Fixed
+
+- **`up` could record a migration it never ran.** `ch-migrate new` writes Alembic's template, then replaces it. When both fell in the same second and were the same size, Python kept running the template it had cached, whose `upgrade()` does nothing, and `up` recorded the revision as applied. The size depends on the message, the object name and, with `--irreversible`, the reason, so it took a particular combination: a 41-character message with a 40-character `--dict` name was one. `new --exchange` and `rebase` rewrote files the same way. Every rewrite now drops the cached bytecode, and `up` and `down` drop it for every revision before they start.
+
+  Only the checkout where a revision was created or rebased could be affected: a fresh checkout, such as CI, compiles the final file. If you ran `up` from that checkout on 0.9.0 or earlier:
+
+  1. Before the first `up` or `down` on 0.9.1, which clear these caches, list the revisions whose cached code is still the template:
+
+     ```bash
+     sh -c 'for f in migrations/versions/*.py; do grep -q get_db "$f" || grep -l get_db "migrations/versions/__pycache__/$(basename "$f" .py)".*.pyc; done' 2>/dev/null
+     ```
+
+     A revision you haven't run yet can be listed too. An empty list doesn't prove none was affected: an edit or a Python upgrade also replaces the cache.
+  2. Compare the revisions you created there with the database. Where a change is missing, put the same statements in a new migration. Upgrading doesn't rerun it, because the database says it was applied.
+
 ## [0.9.0]
 
 0.9 declares users, roles and grants in `access.yaml`. `ch-migrate access plan` shows how a server differs from it, and `access apply` makes the server match, logged in as the admin. A new project's migration role holds only what migrations need, with no right to manage users or roles. A normal `pip install -U` reaches 0.9 from 0.8, so read this before upgrading:
