@@ -23,12 +23,13 @@ from ch_migrate.access.model import AccessSpec, Grant, Role, User
 from ch_migrate.access.planner import Change, Entity, Plan, build_plan, wanted
 from ch_migrate.access.privileges import bundled_tree
 from ch_migrate.access.profiles import load_profiles
-from ch_migrate.access.render import PasswordText, render_bootstrap_sql
+from ch_migrate.access.render import PLACEHOLDER_NOTE, PasswordText, render_bootstrap_sql
 from ch_migrate.access.report import (
-    print_change,
     reader,
     report_check,
     report_node,
+    report_pending,
+    report_problems,
     report_step,
 )
 from ch_migrate.access.server import (
@@ -40,6 +41,7 @@ from ch_migrate.access.server import (
     read_secret,
     require_supported_version,
     secret_is_set,
+    stopped_reason,
 )
 from ch_migrate.access.settings import ProjectSettings
 from ch_migrate.access.writes import Writing
@@ -98,8 +100,7 @@ def declaration(request: Bootstrap) -> AccessSpec:
     """access.yaml for the environment, or legacy mode without one; a `Refusal` if invalid."""
     result = validate_access(request.settings, request.root)
     if result.spec is None:
-        count = len(result.errors)
-        summary = f"Invalid: {count} error{'' if count == 1 else 's'}."
+        summary = f"Invalid: {ui.counted(len(result.errors), 'error')}."
         raise applier.Refusal(*(str(problem) for problem in result.errors), summary)
     return result.spec
 
@@ -205,10 +206,7 @@ def _guarded(write: Callable[[], int]) -> int:
     try:
         return write()
     except Exception as error:  # noqa: BLE001 - after a write, every error is exit 1
-        reason = (
-            str(error) if isinstance(error, AccessError) else f"{type(error).__name__}: {error}"
-        )
-        ui.error(f"`bootstrap` stopped part-way: {hide_secrets(reason)}")
+        ui.error(f"`bootstrap` stopped part-way: {stopped_reason(error)}")
         return 1
     except KeyboardInterrupt:
         # Ctrl-C isn't an Exception, but a write may have run all the same. 130, as
@@ -240,16 +238,10 @@ def _declared_work(run: _Run) -> applier.Work:
 def _declared_writes(run: _Run, work: applier.Work) -> int:
     outcome = applier.run(_client(run), work, report_step)
     after = applier.replan(work, outcome)
-    for shortfall in after.shortfalls:
-        ui.warn(str(shortfall))
-    for message in after.errors:
-        ui.error(message)
+    report_problems(after)
     # A replica still behind at the deadline leaves a change pending even when the check, on
     # the node connected to, passes; `apply` reports the same.
-    if after.pending:
-        ui.step(f"Still pending for {run.settings.environment}:")
-        for change in after.pending:
-            print_change(change)
+    report_pending(after, run.settings.environment)
     ending = _Ending(len(outcome.failures), _check(run), len(after.errors), len(after.pending))
     return _finish(run, ending)
 
@@ -310,7 +302,7 @@ def _check(run: _Run) -> Checked | None:
 
 def _finish(run: _Run, ending: _Ending) -> int:
     """The last line: complete, or each kind of problem counted. Returns the exit code."""
-    problems = _problems(run, ending)
+    problems = _problems(ending)
     environment = run.settings.environment
     if problems:
         ui.error(f"Bootstrap of {environment} isn't complete: {'; '.join(problems)}.")
@@ -322,18 +314,18 @@ def _finish(run: _Run, ending: _Ending) -> int:
     return 0
 
 
-def _problems(run: _Run, ending: _Ending) -> list[str]:
+def _problems(ending: _Ending) -> list[str]:
     """Failed changes, the plan's errors and the check's findings, each counted on its own."""
-    problems = [f"{_count(ending.failed, 'change')} failed"] if ending.failed else []
+    problems = [f"{ui.counted(ending.failed, 'change')} failed"] if ending.failed else []
     if ending.plan_errors:
-        problems.append(f"planning again found {_count(ending.plan_errors, 'error')}")
+        problems.append(f"planning again found {ui.counted(ending.plan_errors, 'error')}")
     if ending.pending:
-        problems.append(f"{_count(ending.pending, 'change')} still pending")
+        problems.append(f"{ui.counted(ending.pending, 'change')} still pending")
     checked = ending.checked
     if checked is None:
         problems.append("its grants couldn't be checked")
-    elif checked is not None and checked.missing:
-        lacking = _count(len(checked.missing), "required grant")
+    elif checked.missing:
+        lacking = ui.counted(len(checked.missing), "required grant")
         problems.append(f"user {checked.user} lacks {lacking}")
     return problems
 
@@ -352,11 +344,7 @@ def _dry_run_header(settings: ProjectSettings, spec: AccessSpec) -> list[str]:
         source = "legacy mode, as 0.8's `bootstrap`"
     else:
         source = f"{ACCESS_FILE}: the database and the migration role and user only"
-    header = [
-        f"-- Bootstrap for {settings.environment}, from {source}.",
-        "-- Replace each <secret:NAME> with that secret's value as a quoted string, such as",
-        "-- 'value', before running it. Left in place, it fails to parse.",
-    ]
+    header = [f"-- Bootstrap for {settings.environment}, from {source}.", *PLACEHOLDER_NOTE]
     cluster = settings.server.cluster
     if cluster and not spec.legacy:
         header += [
@@ -392,7 +380,3 @@ def _entity(holder: Role | User) -> Entity:
 
 def _granting(entity: Entity, grant: Grant) -> Change:
     return Change("best_effort" if grant.best_effort else "grant", entity, grant=grant)
-
-
-def _count(count: int, noun: str) -> str:
-    return f"{count} {noun}" if count == 1 else f"{count} {noun}s"

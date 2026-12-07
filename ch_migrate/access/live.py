@@ -15,6 +15,7 @@ import time
 from dataclasses import dataclass, field, replace
 from typing import Any, Callable, Mapping
 
+from ch_migrate import ui
 from ch_migrate.access.model import Grant, Target
 from ch_migrate.access.privileges import PrivilegeTree, tree_from_document
 from ch_migrate.access.rights import Holdings, Right, rights_of, stored_rows
@@ -31,6 +32,8 @@ _KINDS = ("user", "role")
 _TABLES = ("users", "roles", "grants", "role_grants")
 # A replica that can't be reached fails the read; it never reads as one that holds nothing.
 _EVERY_REPLICA = {"skip_unavailable_shards": 0}
+# The first wait before a read again, in seconds, and the longest, as each wait doubles.
+_FIRST_WAIT, _LONGEST_WAIT = 0.05, 2.0
 # What some servers grant every login: CLUSTER, where ON CLUSTER needs no grant.
 _CLUSTER = Grant(("CLUSTER",), Target())
 
@@ -112,8 +115,6 @@ class Patience:
     """How long to keep reading again before a missing row counts as absent."""
 
     seconds: float = READ_TIMEOUT
-    first_wait: float = 0.05
-    longest_wait: float = 2.0
     sleep: Callable[[float], None] = time.sleep
     # The clock the time limit is measured on. It runs while a read does, too.
     clock: Callable[[], float] = time.monotonic
@@ -206,7 +207,7 @@ class Reader:
         if len(by_hosts) == 1:
             return next(iter(by_hosts.values()))
         found = (
-            f"Clusters {_and(sorted(str(row['cluster']) for row in candidates))} hold this "
+            f"Clusters {ui.joined(sorted(str(row['cluster']) for row in candidates))} hold this "
             "node and list different hosts"
             if by_hosts
             else "No cluster in system.clusters holds this node and another host"
@@ -237,7 +238,7 @@ def read_settled(
 ) -> LiveState:
     """Read, and while a replica may be behind, read again (`LiveState.behind`).
 
-    The waits double from `first_wait` up to `longest_wait`, and none runs past a deadline
+    The waits double from `_FIRST_WAIT` up to `_LONGEST_WAIT`, and none runs past a deadline
     `patience.seconds` after the first read starts, on `patience.clock`. The reads count
     toward it as well as the waits, so slow reads can't stretch it. One last read may start
     at the deadline, so the last wait can see the replicas agree. A read is several
@@ -245,20 +246,15 @@ def read_settled(
     Once it has passed, the last read counts as it is.
     """
     deadline = patience.clock() + patience.seconds
-    state, wait, announced = read(), patience.first_wait, False
+    state, wait, announced = read(), _FIRST_WAIT, False
     while (left := deadline - patience.clock()) > 0 and state.behind(unsettled):
         if not announced:
             patience.on_wait(patience.seconds)
             announced = True
         patience.sleep(min(wait, left))
-        wait = min(wait * 2, patience.longest_wait)
+        wait = min(wait * 2, _LONGEST_WAIT)
         state = read()
     return state
-
-
-def read_live(client: Any, wanted: Wanted) -> LiveState:
-    """One read of everything `wanted` names, as the login `client` holds. It only reads."""
-    return Reader(client).read(wanted)
 
 
 def read_tree(client: Any) -> PrivilegeTree:
@@ -438,8 +434,3 @@ def _membership(row: dict[str, Any]) -> Membership:
         default=bool(row["granted_role_is_default"]),
         admin_option=bool(row["with_admin_option"]),
     )
-
-
-def _and(names: list[str]) -> str:
-    """`a`, `a and b`, or `a, b and c`."""
-    return " and ".join(names) if len(names) < 3 else ", ".join(names[:-1]) + f" and {names[-1]}"

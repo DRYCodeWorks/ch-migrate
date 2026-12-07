@@ -16,7 +16,7 @@ this style too.
 from __future__ import annotations
 
 import sys
-from typing import IO, Any, NoReturn
+from typing import IO, Any, NoReturn, Sequence
 
 import click
 from rich.console import Console
@@ -82,6 +82,18 @@ def fail(message: str, *hints: str) -> NoReturn:
     for line in hints:
         hint(line, stderr=True)
     sys.exit(1)
+
+
+def counted(count: int, noun: str) -> str:
+    """`1 table`, `2 tables`, `2 dictionaries`."""
+    if count == 1:
+        return f"{count} {noun}"
+    return f"{count} {noun[:-1]}ies" if noun.endswith("y") else f"{count} {noun}s"
+
+
+def joined(names: Sequence[str]) -> str:
+    """`a`, `a and b`, or `a, b and c`."""
+    return " and ".join(names) if len(names) < 3 else ", ".join(names[:-1]) + f" and {names[-1]}"
 
 
 def _marked(marker: str, marker_style: str, message: str) -> Text:

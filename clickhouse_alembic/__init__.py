@@ -23,10 +23,6 @@ _MESSAGE = (
 )
 
 
-def __getattr__(name: str) -> Any:
-    return getattr(importlib.import_module(_NEW), name)
-
-
 class _AliasFinder(importlib.abc.MetaPathFinder, importlib.abc.Loader):
     """Resolve `clickhouse_alembic.X` to the already-importable `ch_migrate.X`."""
 
@@ -40,6 +36,10 @@ class _AliasFinder(importlib.abc.MetaPathFinder, importlib.abc.Loader):
 
     def exec_module(self, module: ModuleType) -> None:
         pass  # create_module returned the real, already-executed module
+
+
+def __getattr__(name: str) -> Any:
+    return getattr(importlib.import_module(_NEW), name)
 
 
 def _warn_at_importer() -> None:

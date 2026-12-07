@@ -26,6 +26,12 @@ from ch_migrate.access.templates import statement
 # What a password is written as, from the secret it is read from.
 PasswordText = Callable[[Secret], str]
 
+# The comment lines that head SQL holding password placeholders.
+PLACEHOLDER_NOTE = (
+    "-- Replace each <secret:NAME> with that secret's value as a quoted string, such as",
+    "-- 'value', before running it. Left in place, it fails to parse.",
+)
+
 
 def render_bootstrap_sql(
     spec: AccessSpec, database: str, password: PasswordText | None = None

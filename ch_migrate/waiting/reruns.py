@@ -124,13 +124,13 @@ class RerunGuard:
     def _table(self) -> str:
         return f"{quote_identifier(self.state.database)}.{quote_identifier(TABLE)}"
 
-    def _shared(self) -> bool:
-        return self.state.database_engine.startswith("Shared")
-
     def _replicated(self) -> bool:
         return self.state.database_engine == "Replicated" or (
             not self._shared() and bool(self.state.cluster)
         )
+
+    def _shared(self) -> bool:
+        return self.state.database_engine.startswith("Shared")
 
 
 @dataclass(frozen=True)

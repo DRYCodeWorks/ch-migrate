@@ -22,19 +22,27 @@ class MigrationState:
     version_table: VersionTableState
 
 
-@contextmanager
-def _suppress_stderr():
-    """Suppress stderr during clickhouse_connect operations.
+def get_migration_state(env_config: dict[str, Any]) -> MigrationState:
+    """Read heads and deployment state after the selected replica has caught up."""
+    from clickhouse_connect.driver.binding import quote_identifier
 
-    clickhouse_connect prints "Unexpected Http Driver Exception" directly
-    to stderr on connection failures, bypassing the logging framework.
-    """
-    old_stderr = sys.stderr
-    sys.stderr = io.StringIO()
-    try:
-        yield
-    finally:
-        sys.stderr = old_stderr
+    with _suppress_stderr():
+        client = get_client(env_config)
+        try:
+            db = env_config["database"]
+            state = inspect_version_table(client, db, env_config.get("cluster"))
+            assert_version_mutations_healthy(client, state)
+            state = sync_version_replica(client, state)
+            if not state.table_engine:
+                return MigrationState(set(), state)
+            # Preserve legacy ReplacingMergeTree reads without applying FINAL to MergeTree.
+            final = " FINAL" if state.table_engine.endswith("ReplacingMergeTree") else ""
+            result = client.query(
+                f"SELECT version_num FROM {quote_identifier(db)}.alembic_version{final}"
+            )
+            return MigrationState({row[0] for row in result.result_rows}, state)
+        finally:
+            client.close()
 
 
 def get_client(env_config: dict[str, Any]) -> Any:
@@ -61,24 +69,16 @@ def get_client(env_config: dict[str, Any]) -> Any:
     )
 
 
-def get_migration_state(env_config: dict[str, Any]) -> MigrationState:
-    """Read heads and deployment state after the selected replica has caught up."""
-    from clickhouse_connect.driver.binding import quote_identifier
+@contextmanager
+def _suppress_stderr():
+    """Suppress stderr during clickhouse_connect operations.
 
-    with _suppress_stderr():
-        client = get_client(env_config)
-        try:
-            db = env_config["database"]
-            state = inspect_version_table(client, db, env_config.get("cluster"))
-            assert_version_mutations_healthy(client, state)
-            state = sync_version_replica(client, state)
-            if not state.table_engine:
-                return MigrationState(set(), state)
-            # Preserve legacy ReplacingMergeTree reads without applying FINAL to MergeTree.
-            final = " FINAL" if state.table_engine.endswith("ReplacingMergeTree") else ""
-            result = client.query(
-                f"SELECT version_num FROM {quote_identifier(db)}.alembic_version{final}"
-            )
-            return MigrationState({row[0] for row in result.result_rows}, state)
-        finally:
-            client.close()
+    clickhouse_connect prints "Unexpected Http Driver Exception" directly
+    to stderr on connection failures, bypassing the logging framework.
+    """
+    old_stderr = sys.stderr
+    sys.stderr = io.StringIO()
+    try:
+        yield
+    finally:
+        sys.stderr = old_stderr

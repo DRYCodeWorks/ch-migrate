@@ -37,6 +37,12 @@ _RE_DROP_DICT = re.compile(
     re.IGNORECASE,
 )
 
+# What a DROP TABLE breaks, by the type of each dependent's edge
+_DROP_TABLE_BREAKS = (
+    (DepType.SCHEMA, "error", "breaks schema dependencies:"),
+    (DepType.DATA_FLOW, "warning", "breaks data flow to:"),
+)
+
 
 def validate_migration(sql: str, graph: DependencyGraph) -> list[MigrationWarning]:
     """Check if migration SQL would break dependencies in the graph.
@@ -52,66 +58,23 @@ def validate_migration(sql: str, graph: DependencyGraph) -> list[MigrationWarnin
 
     # Check DROP TABLE
     for m in _RE_DROP_TABLE.finditer(sql):
-        table_name = m.group(2)
-        if table_name in graph.nodes:
-            affected = graph.affected_by_drop(table_name)
-            if affected:
-                # Distinguish schema vs data_flow impact
-                schema_deps = []
-                data_flow_deps = []
-                for edge in graph.edges:
-                    if edge.source == table_name:
-                        if edge.dep_type == DepType.SCHEMA:
-                            schema_deps.append(edge.target)
-                        elif edge.dep_type == DepType.DATA_FLOW:
-                            data_flow_deps.append(edge.target)
+        warnings.extend(_drop_table_warnings(m.group(2), graph))
 
-                if schema_deps:
-                    warnings.append(
-                        MigrationWarning(
-                            severity="error",
-                            message=f"DROP TABLE {table_name} breaks schema dependencies: {', '.join(schema_deps)}",
-                            affected_objects=schema_deps,
-                        )
-                    )
-                if data_flow_deps:
+    # Check DROP VIEW / DROP MATERIALIZED VIEW, then DROP DICTIONARY
+    for pattern, keyword in ((_RE_DROP_VIEW, "VIEW"), (_RE_DROP_DICT, "DICTIONARY")):
+        for m in pattern.finditer(sql):
+            name = m.group(2)
+            if name in graph.nodes:
+                affected = graph.affected_by_drop(name)
+                if affected:
+                    affected_names = [n.name for n in affected]
                     warnings.append(
                         MigrationWarning(
                             severity="warning",
-                            message=f"DROP TABLE {table_name} breaks data flow to: {', '.join(data_flow_deps)}",
-                            affected_objects=data_flow_deps,
+                            message=f"DROP {keyword} {name} affects: {', '.join(affected_names)}",
+                            affected_objects=affected_names,
                         )
                     )
-
-    # Check DROP VIEW / DROP MATERIALIZED VIEW
-    for m in _RE_DROP_VIEW.finditer(sql):
-        view_name = m.group(2)
-        if view_name in graph.nodes:
-            affected = graph.affected_by_drop(view_name)
-            if affected:
-                affected_names = [n.name for n in affected]
-                warnings.append(
-                    MigrationWarning(
-                        severity="warning",
-                        message=f"DROP VIEW {view_name} affects: {', '.join(affected_names)}",
-                        affected_objects=affected_names,
-                    )
-                )
-
-    # Check DROP DICTIONARY
-    for m in _RE_DROP_DICT.finditer(sql):
-        dict_name = m.group(2)
-        if dict_name in graph.nodes:
-            affected = graph.affected_by_drop(dict_name)
-            if affected:
-                affected_names = [n.name for n in affected]
-                warnings.append(
-                    MigrationWarning(
-                        severity="warning",
-                        message=f"DROP DICTIONARY {dict_name} affects: {', '.join(affected_names)}",
-                        affected_objects=affected_names,
-                    )
-                )
 
     return warnings
 
@@ -129,3 +92,20 @@ def build_dependency_graph(client: Any, database: str) -> DependencyGraph:
         A DependencyGraph with nodes and typed edges.
     """
     return get_dependencies(client, database)
+
+
+def _drop_table_warnings(table_name: str, graph: DependencyGraph) -> list[MigrationWarning]:
+    """Each kind of dependent a DROP TABLE breaks, named once per edge.
+
+    Nothing when no dependent is itself in the graph, as `affected_by_drop` decides.
+    """
+    edges = [edge for edge in graph.edges if edge.source == table_name]
+    if table_name not in graph.nodes or not any(edge.target in graph.nodes for edge in edges):
+        return []
+    warnings = []
+    for dep_type, severity, breaks in _DROP_TABLE_BREAKS:
+        targets = [edge.target for edge in edges if edge.dep_type == dep_type]
+        if targets:
+            message = f"DROP TABLE {table_name} {breaks} {', '.join(targets)}"
+            warnings.append(MigrationWarning(severity, message, targets))
+    return warnings

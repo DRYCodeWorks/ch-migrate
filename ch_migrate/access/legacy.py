@@ -18,17 +18,18 @@ from ch_migrate.access.reading import Reader
 from ch_migrate.access.settings import ProjectSettings
 
 LEGACY_MODE_FILE = Path(__file__).with_name("legacy_mode.yaml")
-# The config.yaml keys that each add a role and a user in legacy mode.
-OPTIONAL_USERS = ("mcp_user_name", "dict_reader_name")
-# The secret holding each optional user's password. 0.8 made the user only when it was set.
+# The config.yaml keys that each add a role and a user in legacy mode, and the secret
+# holding each one's password. 0.8 made the user only when that secret was set.
 OPTIONAL_PASSWORDS = {"mcp_user_name": "mcp_password", "dict_reader_name": "dict_reader_password"}
+# The same keys alone. Kept importable: 0.9.0 published it.
+OPTIONAL_USERS = tuple(OPTIONAL_PASSWORDS)
 
 
 def legacy_spec(
     settings: ProjectSettings, profile: Profile, tree: PrivilegeTree
 ) -> tuple[AccessSpec, Reader]:
     """The legacy-mode declaration for one environment, and the reader holding its problems."""
-    names = {key: getattr(settings, key) for key in OPTIONAL_USERS if getattr(settings, key)}
+    names = {key: getattr(settings, key) for key in OPTIONAL_PASSWORDS if getattr(settings, key)}
     values = {**settings.placeholders(), **names}
     reader = Reader(f"{LEGACY_MODE_FILE.name} (built in)", values, tree, canonical=False)
     sections = yaml.safe_load(LEGACY_MODE_FILE.read_text())

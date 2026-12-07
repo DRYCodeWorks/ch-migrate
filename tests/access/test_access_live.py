@@ -14,8 +14,8 @@ from ch_migrate.access.live import (
     LiveState,
     Membership,
     Patience,
+    Reader,
     Wanted,
-    read_live,
     read_settled,
 )
 from ch_migrate.access.privileges import bundled_tree
@@ -68,7 +68,7 @@ def live():
         membership("user etl", "analyst", with_admin_option=1),
         membership("user stranger", "analyst"),
     ]
-    state = read_live(server, Wanted(("analyst", "etl", "nobody"), ("REMOTE", "NOWHERE")))
+    state = Reader(server).read(Wanted(("analyst", "etl", "nobody"), ("REMOTE", "NOWHERE")))
     assert "storage" in server.reads and server.reads.count("grants") == 1
     return state
 
@@ -94,7 +94,7 @@ def test_one_read_sorts_the_rows_by_user_and_role(live):
 
 def test_no_source_is_asked_about_when_none_is_declared():
     server = FakeServer()
-    assert read_live(server, Wanted(("analyst",))).sources == frozenset()
+    assert Reader(server).read(Wanted(("analyst",))).sources == frozenset()
     assert "accepted_sources" not in server.reads
 
 
@@ -104,14 +104,14 @@ def test_no_source_is_asked_about_when_none_is_declared():
 )
 def test_only_a_nodes_own_disk_is_never_behind(storage, may_lag):
     """Keeper, a storage the reader doesn't know, and one it can't read may all be behind."""
-    live = read_live(FakeServer(storage=storage), Wanted(()))
+    live = Reader(FakeServer(storage=storage)).read(Wanted(()))
     assert (live.storage, live.may_lag) == (storage, may_lag)
 
 
 def test_a_server_error_while_reading_is_an_access_error():
     """Such as a login that can't read `system.grants`: the server's own first line."""
     with pytest.raises(AccessError, match="Not enough privileges"):
-        read_live(_Denied(), Wanted(("analyst",)))
+        Reader(_Denied()).read(Wanted(("analyst",)))
 
 
 class _Denied(FakeServer):

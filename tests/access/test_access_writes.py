@@ -7,7 +7,7 @@ options after it, names quoted, default roles, and ON CLUSTER with its settings.
 import pytest
 from fake_access_server import FakeServer, grant_rows
 
-from ch_migrate.access.live import LiveState, Wanted, read_live
+from ch_migrate.access.live import LiveState, Reader, Wanted
 from ch_migrate.access.model import Grant, Target
 from ch_migrate.access.planner import Change, Entity, build_plan
 from ch_migrate.access.privileges import bundled_tree
@@ -30,7 +30,7 @@ def held(*grants, revoked=None):
     if revoked is not None:
         rows += grant_rows(revoked, is_partial_revoke=1)
     fake.tables["grants"] += [{"user_name": None, "role_name": "reader", **row} for row in rows]
-    return read_live(fake, Wanted(("reader",)))
+    return Reader(fake).read(Wanted(("reader",)))
 
 
 def replace_writes(spec, live):

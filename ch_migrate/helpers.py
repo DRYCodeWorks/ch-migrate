@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import os
 import re
+import warnings
 from pathlib import Path
 from typing import Any
 
@@ -84,12 +85,20 @@ def get_config_value(key: str) -> str | None:
     """
     Get a configuration value from environment.
 
+    Deprecated: use `os.environ.get(key)`. This helper will be removed in 1.0.
+
     Args:
         key: Environment variable name
 
     Returns:
         Value or None if not set
     """
+    warnings.warn(
+        "ch_migrate.helpers.get_config_value is deprecated and will be removed in 1.0; "
+        "use os.environ.get(key) instead.",
+        FutureWarning,
+        stacklevel=2,
+    )
     return os.environ.get(key)
 
 

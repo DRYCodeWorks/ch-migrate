@@ -66,31 +66,6 @@ def find_dependent_dictionaries(env_config: dict[str, Any], table_name: str) -> 
         return []
 
 
-def _make_shadow_ddl(ddl: str, table_name: str) -> str:
-    """Transform a CREATE TABLE statement into a shadow table version.
-
-    Replaces the table name with <table>_shadow and adds IF NOT EXISTS.
-    """
-    # Replace table name (handles db.table and just table patterns)
-    shadow = re.sub(
-        rf"(CREATE\s+TABLE\s+)(\S+\.)?{re.escape(table_name)}\b",
-        rf"\g<1>\g<2>{table_name}_shadow",
-        ddl,
-        count=1,
-        flags=re.IGNORECASE,
-    )
-    # Add IF NOT EXISTS if not present
-    if "IF NOT EXISTS" not in shadow.upper():
-        shadow = re.sub(
-            r"(CREATE\s+TABLE\s+)",
-            r"\1IF NOT EXISTS ",
-            shadow,
-            count=1,
-            flags=re.IGNORECASE,
-        )
-    return shadow
-
-
 def generate_exchange_sql(table_name: str, current_ddl: str | None = None) -> str:
     """Generate the SQL file content for an EXCHANGE TABLES migration.
 
@@ -135,6 +110,44 @@ def generate_exchange_sql(table_name: str, current_ddl: str | None = None) -> st
         f"ENGINE = MergeTree\n"
         f"ORDER BY tuple()\n"
     )
+
+
+def rewrite_migration_file(
+    migration_path: Path,
+    table_name: str,
+    sql_path: str,
+    dict_names: list[str] | None = None,
+) -> None:
+    """Rewrite an alembic-generated migration file with EXCHANGE pattern.
+
+    Reads the revision and down_revision from the existing file, then
+    overwrites it with the EXCHANGE TABLES template.
+
+    Args:
+        migration_path: Path to the generated migration .py file.
+        table_name: Table being exchanged.
+        sql_path: Relative path to the SQL history file.
+        dict_names: Dictionaries to reload after exchange, if any.
+    """
+    content = migration_path.read_text()
+
+    rev_match = re.search(r'revision\s*=\s*["\'](\w+)["\']', content)
+    down_match = re.search(r'down_revision\s*=\s*["\'](\w+)["\']', content)
+    msg_match = re.search(r'^"""(.+?)$', content, re.MULTILINE)
+
+    revision = rev_match.group(1) if rev_match else "UNKNOWN"
+    down_revision = down_match.group(1) if down_match else None
+    message = msg_match.group(1) if msg_match else table_name
+
+    new_content = generate_exchange_migration(
+        revision=revision,
+        down_revision=down_revision,
+        message=message,
+        table_name=table_name,
+        sql_path=sql_path,
+        dict_names=dict_names,
+    )
+    write_revision(migration_path, new_content)
 
 
 def generate_exchange_migration(
@@ -213,39 +226,26 @@ def downgrade() -> None:
 '''
 
 
-def rewrite_migration_file(
-    migration_path: Path,
-    table_name: str,
-    sql_path: str,
-    dict_names: list[str] | None = None,
-) -> None:
-    """Rewrite an alembic-generated migration file with EXCHANGE pattern.
+def _make_shadow_ddl(ddl: str, table_name: str) -> str:
+    """Transform a CREATE TABLE statement into a shadow table version.
 
-    Reads the revision and down_revision from the existing file, then
-    overwrites it with the EXCHANGE TABLES template.
-
-    Args:
-        migration_path: Path to the generated migration .py file.
-        table_name: Table being exchanged.
-        sql_path: Relative path to the SQL history file.
-        dict_names: Dictionaries to reload after exchange, if any.
+    Replaces the table name with <table>_shadow and adds IF NOT EXISTS.
     """
-    content = migration_path.read_text()
-
-    rev_match = re.search(r'revision\s*=\s*["\'](\w+)["\']', content)
-    down_match = re.search(r'down_revision\s*=\s*["\'](\w+)["\']', content)
-    msg_match = re.search(r'^"""(.+?)$', content, re.MULTILINE)
-
-    revision = rev_match.group(1) if rev_match else "UNKNOWN"
-    down_revision = down_match.group(1) if down_match else None
-    message = msg_match.group(1) if msg_match else table_name
-
-    new_content = generate_exchange_migration(
-        revision=revision,
-        down_revision=down_revision,
-        message=message,
-        table_name=table_name,
-        sql_path=sql_path,
-        dict_names=dict_names,
+    # Replace table name (handles db.table and just table patterns)
+    shadow = re.sub(
+        rf"(CREATE\s+TABLE\s+)(\S+\.)?{re.escape(table_name)}\b",
+        rf"\g<1>\g<2>{table_name}_shadow",
+        ddl,
+        count=1,
+        flags=re.IGNORECASE,
     )
-    write_revision(migration_path, new_content)
+    # Add IF NOT EXISTS if not present
+    if "IF NOT EXISTS" not in shadow.upper():
+        shadow = re.sub(
+            r"(CREATE\s+TABLE\s+)",
+            r"\1IF NOT EXISTS ",
+            shadow,
+            count=1,
+            flags=re.IGNORECASE,
+        )
+    return shadow

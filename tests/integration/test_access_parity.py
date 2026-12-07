@@ -20,7 +20,7 @@ from test_access_apply import READ_GRANTS, admin_login, cluster_project, use_adm
 from test_access_plan import access, marked, write_access
 from test_access_spike import SMALLEST_ADMIN
 
-from ch_migrate.access.live import Wanted, read_live
+from ch_migrate.access.live import Reader, Wanted
 
 pytestmark = pytest.mark.integration
 
@@ -162,7 +162,7 @@ def test_a_create_goes_to_the_first_directory_that_can_take_one(
         "SELECT storage FROM system.roles WHERE name = {name:String}",
         parameters={"name": f"{project.name}_made"},
     )
-    assert read_live(client, Wanted(())).storage == dict(directories)[stored]
+    assert Reader(client).read(Wanted(())).storage == dict(directories)[stored]
     write_access(project, ONE_ROLE)
     project.configure(access_read_timeout=0.3)
     result = access(project, "plan", "it")

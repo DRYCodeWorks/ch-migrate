@@ -2,7 +2,7 @@
 
 import json
 import os
-from typing import Iterable, Optional, Union
+from typing import Optional, Union
 from urllib.parse import quote, quote_plus
 
 
@@ -74,14 +74,14 @@ def remember_secret(value: str) -> None:
         _SEEN.add(str(value))
 
 
-def hide_secrets(text: str, secrets: Iterable[str] = ()) -> str:
-    """`text` with every secret seen so far, and each of `secrets`, replaced by `[hidden]`.
+def hide_secrets(text: str) -> str:
+    """`text` with every secret seen so far replaced by `[hidden]`.
 
     Each is hidden raw, as a URL or a form encodes it, since a driver error can quote the
     request, and as SQLAlchemy escapes it in a statement it quotes: `%` doubled, and `:`
     after a backslash.
     """
-    for secret in sorted({*_SEEN, *secrets}, key=len, reverse=True):
+    for secret in sorted(_SEEN, key=len, reverse=True):
         if not secret:  # "" would put the mark between every two characters
             continue
         for form in sorted(_forms(secret), key=len, reverse=True):
@@ -93,6 +93,77 @@ def _forms(secret: str) -> set[str]:
     """`secret` as it can appear in an error: raw, URL- or form-encoded, or SQL-escaped."""
     escaped = {secret.replace("%", "%%"), secret.replace(":", "\\:")}
     return {secret, quote(secret), quote(secret, safe=""), quote_plus(secret), *escaped}
+
+
+# style-ok: 0.8's get_secret body, unchanged apart from its name
+def _find_secret(
+    env_name: str,
+    key: str,
+    *,
+    ssm_path: Optional[Union[str, dict]] = None,
+    aws_region: Optional[str] = None,
+    required: bool = True,
+) -> Optional[str]:
+    """`get_secret` without remembering what it found."""
+    # If SSM path provided, use SSM directly (don't check env vars)
+    if ssm_path:
+        return _ssm_secret(ssm_path, aws_region, required)
+
+    # No SSM path - use environment variables
+    env_var = f"CH_{env_name.upper()}_{key.upper()}"
+    value = os.environ.get(env_var)
+    if value:
+        return value
+
+    # Legacy support: CH_{ENV}_PASSWORD for migration_password
+    if key == "migration_password":
+        legacy_var = f"CH_{env_name.upper()}_PASSWORD"
+        value = os.environ.get(legacy_var)
+        if value:
+            return value
+
+    # Not found anywhere
+    if required:
+        raise ValueError(
+            f"{env_var} is required. "
+            f"Set it in .env.local or provide an SSM path in config.yaml."
+        )
+
+    return None
+
+
+def _ssm_secret(
+    ssm_path: Union[str, dict], aws_region: Optional[str], required: bool
+) -> Optional[str]:
+    """The value at an SSM path, or at the JSON key it names; None when optional and absent."""
+    path, json_key = _parse_ssm_path(ssm_path)
+    client = _get_ssm_client(aws_region)
+    ClientError = _get_ssm_exceptions()
+    try:
+        response = client.get_parameter(Name=path, WithDecryption=True)
+        value = response["Parameter"]["Value"]
+    except ClientError as e:
+        error_code = e.response.get("Error", {}).get("Code", "")
+        if error_code == "ParameterNotFound":
+            if required:
+                raise SSMSecretNotFoundError(f"SSM parameter not found: {path}") from e
+            return None
+        # Re-raise other AWS errors (permission denied, etc.)
+        raise
+
+    # Extract JSON key if specified
+    if json_key:
+        try:
+            data = json.loads(value)
+        except json.JSONDecodeError as e:
+            raise SSMJsonKeyError(
+                f"SSM parameter '{path}' is not valid JSON (needed for key '{json_key}')"
+            ) from e
+        if json_key not in data:
+            raise SSMJsonKeyError(f"JSON key '{json_key}' not found in SSM parameter '{path}'")
+        return str(data[json_key])
+
+    return value  # type: ignore[no-any-return]
 
 
 def _get_ssm_client(region: Optional[str] = None):  # type: ignore[no-untyped-def]
@@ -145,67 +216,3 @@ def _parse_ssm_path(ssm_path: Union[str, dict]) -> tuple[str, Optional[str]]:
         return path, json_key
     else:
         return ssm_path, None
-
-
-# style-ok: 0.8's get_secret body, unchanged apart from its name
-def _find_secret(
-    env_name: str,
-    key: str,
-    *,
-    ssm_path: Optional[Union[str, dict]] = None,
-    aws_region: Optional[str] = None,
-    required: bool = True,
-) -> Optional[str]:
-    """`get_secret` without remembering what it found."""
-    # If SSM path provided, use SSM directly (don't check env vars)
-    if ssm_path:
-        path, json_key = _parse_ssm_path(ssm_path)
-        client = _get_ssm_client(aws_region)
-        ClientError = _get_ssm_exceptions()
-        try:
-            response = client.get_parameter(Name=path, WithDecryption=True)
-            value = response["Parameter"]["Value"]
-        except ClientError as e:
-            error_code = e.response.get("Error", {}).get("Code", "")
-            if error_code == "ParameterNotFound":
-                if required:
-                    raise SSMSecretNotFoundError(f"SSM parameter not found: {path}") from e
-                return None
-            # Re-raise other AWS errors (permission denied, etc.)
-            raise
-
-        # Extract JSON key if specified
-        if json_key:
-            try:
-                data = json.loads(value)
-            except json.JSONDecodeError as e:
-                raise SSMJsonKeyError(
-                    f"SSM parameter '{path}' is not valid JSON (needed for key '{json_key}')"
-                ) from e
-            if json_key not in data:
-                raise SSMJsonKeyError(f"JSON key '{json_key}' not found in SSM parameter '{path}'")
-            return str(data[json_key])
-
-        return value  # type: ignore[no-any-return]
-
-    # No SSM path - use environment variables
-    env_var = f"CH_{env_name.upper()}_{key.upper()}"
-    value = os.environ.get(env_var)
-    if value:
-        return value
-
-    # Legacy support: CH_{ENV}_PASSWORD for migration_password
-    if key == "migration_password":
-        legacy_var = f"CH_{env_name.upper()}_PASSWORD"
-        value = os.environ.get(legacy_var)
-        if value:
-            return value
-
-    # Not found anywhere
-    if required:
-        raise ValueError(
-            f"{env_var} is required. "
-            f"Set it in .env.local or provide an SSM path in config.yaml."
-        )
-
-    return None

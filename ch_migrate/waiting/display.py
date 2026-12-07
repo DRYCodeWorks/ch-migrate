@@ -209,7 +209,7 @@ class _Wait:
 
     def _mutation_totals(self, progress: MutationProgress) -> str:
         parts = sum(self.parts_total.values())
-        text = f"{_named(progress.mutation)} · {parts} {'part' if parts == 1 else 'parts'}"
+        text = f"{_named(progress.mutation)} · {ui.counted(parts, 'part')}"
         if self.bytes_total and len(self.bytes_total) == len(self.parts_total):
             text += f" · {_size(sum(self.bytes_total.values()))}"
         if len(self.parts_total) > 1:

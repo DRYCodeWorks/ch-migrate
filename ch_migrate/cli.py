@@ -44,80 +44,6 @@ if _env_local.exists():
     load_dotenv(_env_local)
 
 
-def _require_current_env() -> None:
-    from ch_migrate.alembic_env import has_current_env
-
-    if has_current_env(Path.cwd() / "migrations" / "env.py"):
-        return
-    raise ui.Failure(
-        "This project's migrations/env.py is from ch-migrate 0.x.",
-        "Run `ch-migrate upgrade-env`.",
-    )
-
-
-def _refuse_irreversible_downgrade(environment: str, target: str) -> None:
-    from ch_migrate.connection import get_migration_state
-    from ch_migrate.downgrade import irreversible_reason, revisions_to_revert
-    from ch_migrate.rebase import build_revision_graph
-
-    try:
-        env_config = get_env_config(environment, Path.cwd() / "config.yaml")
-        heads = get_migration_state(env_config).heads
-    except Exception:
-        return  # `up`/`down` report configuration and connection errors themselves.
-    graph = build_revision_graph(Path.cwd() / "migrations" / "versions")
-    revisions = revisions_to_revert(graph, heads, target)
-    if revisions is None:
-        ui.warn("The downgrade range is unknown; relying on each migration's own refusal.")
-        return
-    reasons = {rev: irreversible_reason(graph, rev) for rev in revisions}
-    if any(reason is not None for reason in reasons.values()):
-        _report_irreversible_range(environment, graph, reasons)
-        sys.exit(1)
-
-
-def _report_irreversible_range(
-    environment: str, graph: RevisionGraph, reasons: dict[str, str | None]
-) -> None:
-    """Show every migration the downgrade would revert, newest first, marking which can't be.
-
-    Listing the whole range keeps it clear that only the marked migrations are
-    irreversible, not everything the downgrade touches.
-    """
-    blocked = [rev for rev, reason in reasons.items() if reason is not None]
-    if len(reasons) == 1:
-        summary = "The migration it would revert is irreversible:"
-    else:
-        verb = "is" if len(blocked) == 1 else "are"
-        summary = (
-            f"Of the {len(reasons)} migrations it would revert, {len(blocked)} {verb} irreversible:"
-        )
-    ui.error(f"Downgrade refused; nothing was run. {summary}")
-    for rev, reason in reasons.items():
-        name = graph.migrations[rev].description or ""
-        marker, status = (
-            ("✗", f"irreversible: {reason}") if reason is not None else (" ", "reversible")
-        )
-        ui.detail(f"{marker} {rev[:8]}  {name}  ({status})", stderr=True)
-    newest_blocked = blocked[0]
-    above = list(reasons).index(newest_blocked)
-    if above:
-        ui.hint(
-            f"Run `ch-migrate down {environment} -r {newest_blocked[:8]}` to revert only the "
-            f"{_plural(above, 'migration')} above {newest_blocked[:8]}.",
-            stderr=True,
-        )
-    if len(blocked) == 1:
-        fix = f"To revert {newest_blocked[:8]}, write its downgrade and remove its irreversible marker"
-    else:
-        fix = "To revert them, write their downgrades and remove their irreversible markers"
-    ui.hint(f"{fix} in a reviewed change.", stderr=True)
-
-
-def _plural(count: int, noun: str) -> str:
-    return f"{count} {noun}" if count == 1 else f"{count} {noun}s"
-
-
 @click.group()
 # The distribution (ch-migrate-cli) and import names differ, so click cannot infer it.
 @click.version_option(__version__, prog_name="ch-migrate")
@@ -270,86 +196,6 @@ def history(environment: str, json_output: bool) -> None:
     render_history(state.graph, state.applied, db_error=state.db_error)
 
 
-@dataclass(frozen=True)
-class _MigrationState:
-    env_config: dict[str, Any]
-    graph: RevisionGraph
-    applied: set[str] | None  # None when the database could not be read
-    db_error: str | None
-    heads: set[str]
-
-
-def _load_migration_state(environment: str) -> _MigrationState:
-    """Local revision graph plus what the database says is applied."""
-    from ch_migrate.connection import get_migration_state
-    from ch_migrate.rebase import build_revision_graph
-
-    env_config = _env_config_or_fail(environment)
-    graph = build_revision_graph(_versions_dir_or_fail())
-    try:
-        state = get_migration_state(env_config)
-        heads = state.heads
-        if warning := state.version_table.warning():
-            ui.warn(warning)
-    except Exception as e:
-        return _MigrationState(env_config, graph, None, str(e), set())
-    applied: set[str] = set()
-    unknown = [head for head in heads if head not in graph.migrations]
-    for head in heads:
-        if head in graph.migrations:
-            applied.update(graph.walk_to_root(head))
-    for head in unknown:
-        ui.warn(f"The database is at {head[:12]}, which is not in your local migration files.")
-    if unknown:
-        ui.warn("Applied status may be incomplete; pull the missing revisions.")
-    return _MigrationState(env_config, graph, applied, None, heads)
-
-
-def _env_config_or_fail(environment: str) -> dict[str, Any]:
-    try:
-        return get_env_config(environment, Path.cwd() / "config.yaml")
-    except Exception as e:
-        if click.get_current_context().params.get("json_output"):
-            command_failure(f"Error loading config: {e}")
-        ui.fail(f"Could not load config: {e}")
-
-
-def _versions_dir_or_fail() -> Path:
-    versions_dir = Path.cwd() / "migrations" / "versions"
-    if not versions_dir.exists():
-        if click.get_current_context().params.get("json_output"):
-            command_failure("Error: migrations/versions/ not found")
-        ui.fail("migrations/versions/ not found.", "Run `ch-migrate init` to create a project.")
-    return versions_dir
-
-
-def _check_mv_declarations() -> None:
-    """Refuse `up` when a materialized-view migration lacks its declarations."""
-    from ch_migrate.config import load_config
-    from ch_migrate.lint import LintConfig
-    from ch_migrate.mv_validate import validate_mv_migrations
-
-    versions_dir = Path.cwd() / "migrations" / "versions"
-    if not versions_dir.exists():
-        return
-    cutoff = None
-    config_path = Path.cwd() / "config.yaml"
-    if config_path.exists():
-        try:
-            cutoff = LintConfig.from_config(load_config(config_path)).mv_validation_cutoff
-        except Exception as e:
-            ui.warn(f"Could not load lint config: {e}")
-    mv_errors = validate_mv_migrations(versions_dir, cutoff_date=cutoff)
-    if not mv_errors:
-        return
-    ui.error("Materialized view declarations are incomplete; nothing was run.")
-    for error in mv_errors:
-        where = f"{error.file} ({error.mv_name})" if error.mv_name else error.file
-        ui.detail(f"{where}: {error.message}", stderr=True)
-    ui.hint("Fix these, or pass `--skip-mv-check` to run anyway.", stderr=True)
-    sys.exit(1)
-
-
 @main.command()
 @click.argument("environment")
 @click.argument("name")
@@ -399,175 +245,11 @@ def new(
     if migration_path is None:
         ui.fail("Could not find the revision file Alembic generated.")
     if exchange:
-        revision = _extract_revision_from_output(result.stdout) or ""
-        _create_exchange_scaffold(environment, table_name or "", revision, result.stdout)
+        _create_exchange_scaffold(environment, table_name or "", migration_path)
     elif python_migration:
         _create_python_migration(migration_path, options)
     else:
         _create_sql_first_migration(migration_path, options)
-
-
-def _check_new_options(options: NewOptions) -> None:
-    problems = []
-    if len(options.named_objects()) > 1:
-        problems.append("use only one of --table, --view and --dict")
-    if options.exchange and not options.table_name:
-        problems.append("--exchange requires --table")
-    if options.exchange and options.python_migration:
-        problems.append("--exchange cannot be combined with --python")
-    if options.irreversible_reason is not None:
-        if options.exchange or options.python_migration:
-            problems.append("--irreversible cannot be combined with --python or --exchange")
-        if not options.irreversible_reason.strip():
-            problems.append("--irreversible needs a non-empty reason")
-    for problem in problems:
-        ui.error(problem)
-    if problems:
-        sys.exit(1)
-
-
-def _create_sql_first_migration(migration_path: Path, options: NewOptions) -> None:
-    from ch_migrate.authoring import read_revision_header, render_revision, write_sql_files
-    from ch_migrate.revision_files import write_revision
-
-    header = read_revision_header(migration_path)
-    files = write_sql_files(Path.cwd() / "migrations" / "sql", header, options)
-    write_revision(migration_path, render_revision(header, files, options.irreversible_reason))
-    ui.success(f"Created migration {header.revision[:8]}  {header.message}")
-    ui.detail(f"migrations/sql/{files.upgrade}")
-    if files.downgrade:
-        ui.detail(f"migrations/sql/{files.downgrade}")
-        ui.hint("Write the SQL in these files; the revision needs no edits.")
-    else:
-        ui.hint("Write the SQL in this file; the revision needs no edits.")
-        ui.hint("It is marked irreversible, so `ch-migrate down` will refuse to revert it.")
-
-
-def _create_python_migration(migration_path: Path, options: NewOptions) -> None:
-    from ch_migrate.authoring import read_revision_header
-
-    header = read_revision_header(migration_path)
-    ui.success(f"Created migration {header.revision[:8]}  {header.message}")
-    ui.detail(str(migration_path.relative_to(Path.cwd())))
-    named = options.named_objects()
-    if named:
-        object_type, object_name = named[0]
-        sql_path = _create_sql_file(object_name, object_type, header.revision)
-        if sql_path:
-            ui.detail(str(sql_path.relative_to(Path.cwd())))
-    ui.hint("Write upgrade() and downgrade() in the revision file.")
-
-
-def _extract_revision_from_output(stdout: str) -> str | None:
-    """Extract revision ID from alembic output by reading the generated file."""
-    # Find the generated file path from output
-    # Format: "Generating /path/to/migrations/versions/<filename>.py ...  done"
-    # Note: Terminal wrapping may insert newlines/spaces in path
-    match = re.search(r"Generating (.+?\.py)", stdout, re.DOTALL)
-    if not match:
-        return None
-
-    # Clean up newline+spaces inserted by terminal wrapping (preserves intentional spaces)
-    file_path = re.sub(r"\n\s*", "", match.group(1))
-    migration_file = Path(file_path)
-    if not migration_file.exists():
-        return None
-
-    # Parse revision from file content
-    content = migration_file.read_text()
-    rev_match = re.search(r'revision = ["\'](\w+)["\']', content)
-    return rev_match.group(1) if rev_match else None
-
-
-def _create_sql_file(name: str, object_type: str, revision: str) -> Path | None:
-    """Create SQL history file for a migration.
-
-    Args:
-        name: Object name (e.g., "users")
-        object_type: One of "table", "view", "dictionary"
-        revision: Alembic revision ID
-
-    Returns:
-        Path to created file, or None if failed
-    """
-    # Determine directory (tables, views, dictionaries)
-    type_dir = f"{object_type}s" if object_type != "dictionary" else "dictionaries"
-    sql_dir = Path.cwd() / "migrations" / "sql" / "history" / type_dir / name
-    sql_dir.mkdir(parents=True, exist_ok=True)
-
-    # Use datetime prefix for ordering (matches alembic's file_template format)
-    now = datetime.now()
-    date_prefix = now.strftime("%Y_%m_%d_%H%M")
-
-    # Create SQL file with minimal header
-    sql_file = sql_dir / f"{date_prefix}_{revision}.sql"
-    template = f"""-- {name} {object_type}
--- Migration: {revision}
--- Created: {now.strftime("%Y-%m-%d %H:%M")}
-
-"""
-    sql_file.write_text(template)
-    return sql_file
-
-
-def _create_exchange_scaffold(
-    environment: str, table_name: str, revision: str, alembic_stdout: str
-) -> None:
-    """Create EXCHANGE TABLES migration scaffold.
-
-    Rewrites the alembic-generated migration with the EXCHANGE pattern
-    and creates a SQL history file for the shadow table.
-    """
-    from ch_migrate.scaffold import (
-        fetch_current_ddl,
-        find_dependent_dictionaries,
-        generate_exchange_sql,
-        rewrite_migration_file,
-    )
-
-    config_path = Path.cwd() / "config.yaml"
-
-    # Try to connect to live DB for current DDL and dict detection
-    current_ddl: str | None = None
-    dict_names: list[str] = []
-    try:
-        env_config = get_env_config(environment, config_path)
-        current_ddl = fetch_current_ddl(env_config, table_name)
-        if current_ddl:
-            ui.detail(f"Fetched the current DDL for {table_name}")
-        dict_names = find_dependent_dictionaries(env_config, table_name)
-        if dict_names:
-            ui.detail(f"Found dependent dictionaries: {', '.join(dict_names)}")
-    except Exception:
-        ui.warn("Could not connect to the database; the scaffold uses placeholder DDL.")
-
-    # Create SQL history file with shadow table DDL
-    sql_content = generate_exchange_sql(table_name, current_ddl)
-    sql_path = _create_sql_file(table_name, "table", revision)
-    if sql_path:
-        sql_path.write_text(sql_content)
-
-        # Rewrite the migration .py with EXCHANGE pattern
-        migration_path = _find_migration_file(alembic_stdout)
-        if migration_path:
-            rel_sql = str(sql_path.relative_to(Path.cwd() / "migrations" / "sql"))
-            rewrite_migration_file(migration_path, table_name, rel_sql, dict_names or None)
-            ui.success(f"Created EXCHANGE TABLES migration {revision[:8]} for {table_name}")
-            ui.detail(str(migration_path.relative_to(Path.cwd())))
-            ui.detail(str(sql_path.relative_to(Path.cwd())))
-            ui.hint("Edit the shadow table's CREATE statement in the SQL file.")
-        else:
-            ui.warn("Could not locate the migration file to rewrite.")
-
-
-def _find_migration_file(alembic_stdout: str) -> Path | None:
-    """Find the migration .py file path from alembic output."""
-    match = re.search(r"Generating (.+?\.py)", alembic_stdout, re.DOTALL)
-    if not match:
-        return None
-    file_path = re.sub(r"\n\s*", "", match.group(1))
-    path = Path(file_path)
-    return path if path.exists() else None
 
 
 @main.command()
@@ -630,19 +312,6 @@ def rebase(environment: str, onto: str | None, dry_run: bool) -> None:
 
     apply_rebase(changes)
     ui.success("Rebase complete.")
-
-
-def _deployed_head(environment: str) -> str:
-    """The revision `alembic current` reports for this environment."""
-    explicit = "Use `--onto REVISION` to name the target explicitly."
-    result = run_alembic(environment, ["current"])
-    if result.returncode != 0:
-        ui.fail(f"Could not read the current revision: {alembic_failure(result)}", explicit)
-    # Format: "abc123 (head)" or "abc123"
-    current = re.search(r"(\w{4,})", result.stdout)
-    if current is None:
-        ui.fail("Could not parse the current revision from Alembic's output.", explicit)
-    return current.group(1)
 
 
 @main.command()
@@ -722,66 +391,6 @@ def lint(environment: str | None, json_output: bool) -> None:
     sys.exit(1 if report.has_errors else 0)
 
 
-@dataclass(frozen=True)
-class _LintScope:
-    """What a runtime lint checks against; empty for a static lint."""
-
-    client: Any = None
-    database: str | None = None
-    revisions: set[str] | None = None
-
-
-def _lint_config(config_path: Path) -> LintConfig:
-    from ch_migrate.config import load_config
-    from ch_migrate.lint import LintConfig
-
-    if not config_path.exists():
-        return LintConfig()
-    try:
-        return LintConfig.from_config(load_config(config_path))
-    except Exception as error:
-        raise ui.Failure(f"Invalid lint configuration: {error}") from error
-
-
-def _lint_scope(environment: str, versions_dir: Path) -> _LintScope:
-    """The environment's pending revisions and a client for the live checks."""
-    from ch_migrate.connection import get_client, get_migration_state
-    from ch_migrate.rebase import build_revision_graph
-    from ch_migrate.statements import pending_revisions
-
-    try:
-        env_config = get_env_config(environment, Path.cwd() / "config.yaml")
-        revisions = pending_revisions(
-            build_revision_graph(versions_dir), get_migration_state(env_config).heads
-        )
-        return _LintScope(get_client(env_config), env_config["database"], revisions)
-    except Exception as e:
-        message = f"Could not work out the pending revisions for {environment}: {e}"
-        if click.get_current_context().params.get("json_output"):
-            command_failure(message)
-        ui.fail(message)
-
-
-def _run_lint(versions_dir: Path, lint_config: LintConfig, scope: _LintScope) -> LintReport:
-    from ch_migrate.lint import lint_migrations
-
-    try:
-        return lint_migrations(
-            versions_dir,
-            config=lint_config,
-            client=scope.client,
-            database=scope.database,
-            revisions=scope.revisions,
-        )
-    except (OSError, SyntaxError, ValueError) as e:
-        if click.get_current_context().params.get("json_output"):
-            command_failure(str(e))
-        ui.fail(str(e))
-    finally:
-        if scope.client is not None:
-            scope.client.close()
-
-
 @main.command()
 @click.argument("environment")
 @click.option(
@@ -804,18 +413,10 @@ def deps(environment: str, validate_sql: str | None) -> None:
       ch-migrate deps dev
       ch-migrate deps dev --validate migrations/sql/history/tables/users/drop.sql
     """
-    from ch_migrate.connection import get_client
     from ch_migrate.deps import build_dependency_graph, validate_migration
     from ch_migrate.display import render_dependency_tree
 
-    env_config = _env_config_or_fail(environment)
-    database = env_config["database"]
-
-    try:
-        client = get_client(env_config)
-    except Exception as e:
-        ui.fail(f"Could not connect to {environment}: {e}")
-
+    client, database = _client_or_fail(environment)
     ui.step(f"Reading dependencies in {environment} ({database})")
 
     try:
@@ -877,86 +478,6 @@ def diff_cmd(environment: str, snapshot_dir: str | None, json_output: bool) -> N
             "to accept the live schema."
         )
         sys.exit(1)
-
-
-_SNAPSHOT_TYPE_DIRS = {
-    "tables": "table",
-    "views": "view",
-    "materialized_views": "materialized_view",
-    "dictionaries": "dictionary",
-}
-
-
-def _latest_snapshot(environment: str) -> Path:
-    """The last snapshot directory by name; it is not matched to the environment."""
-    snapshots_base = Path.cwd() / "migrations" / "sql" / "snapshots"
-    dirs = sorted(snapshots_base.iterdir()) if snapshots_base.exists() else []
-    if not dirs:
-        if click.get_current_context().params.get("json_output"):
-            command_failure(f"No snapshots found. Run `ch-migrate snapshot {environment}` first.")
-        ui.fail("No snapshots found.", f"Run `ch-migrate snapshot {environment}` first.")
-    return dirs[-1]
-
-
-def _snapshot_schema(snap_path: Path, database: str) -> Schema:
-    """Load the CREATE statements a snapshot directory holds."""
-    from ch_migrate.introspect import VERSION_TABLE, Schema
-
-    local_schema = Schema(database=database)
-    schema_attrs = {
-        "table": local_schema.tables,
-        "view": local_schema.views,
-        "materialized_view": local_schema.materialized_views,
-        "dictionary": local_schema.dictionaries,
-    }
-    for dir_name, obj_type in _SNAPSHOT_TYPE_DIRS.items():
-        type_path = snap_path / dir_name
-        if not type_path.exists():
-            continue
-        for sql_file in sorted(type_path.glob("*.sql")):
-            name = sql_file.stem
-            if name == VERSION_TABLE:
-                continue  # older snapshots captured Alembic's own table
-            schema_attrs[obj_type][name] = _snapshot_object(obj_type, name, sql_file.read_text())
-    return local_schema
-
-
-def _snapshot_object(obj_type: str, name: str, ddl: str) -> Any:
-    """Parse one object's DDL, or keep the raw DDL when it can't be parsed."""
-    from ch_migrate.introspect import (
-        DictDefinition,
-        MVDefinition,
-        TableDefinition,
-        ViewDefinition,
-        parse_create_statement,
-    )
-
-    parsed = parse_create_statement(ddl)
-    if parsed:
-        return parsed
-    fallback_types = {
-        "table": lambda: TableDefinition(name=name, engine="", raw_ddl=ddl),
-        "view": lambda: ViewDefinition(name=name, select_query="", raw_ddl=ddl),
-        "materialized_view": lambda: MVDefinition(name=name, raw_ddl=ddl),
-        "dictionary": lambda: DictDefinition(name=name, raw_ddl=ddl),
-    }
-    return fallback_types[obj_type]()
-
-
-def _live_schema(env_config: dict[str, Any], environment: str) -> Schema:
-    from ch_migrate.connection import get_client
-    from ch_migrate.introspect import get_live_schema
-
-    try:
-        client = get_client(env_config)
-        try:
-            return get_live_schema(client, env_config["database"])
-        finally:
-            client.close()
-    except Exception as e:
-        if click.get_current_context().params.get("json_output"):
-            command_failure(f"Error connecting to {environment}: {e}")
-        ui.fail(f"Could not read the live schema from {environment}: {e}")
 
 
 @main.command(name="upgrade-env")
@@ -1038,18 +559,10 @@ def snapshot(environment: str, exclude: tuple[str, ...], include_filter: tuple[s
     """
     import fnmatch
 
-    from ch_migrate.connection import get_client
     from ch_migrate.display import render_snapshot_progress
-    from ch_migrate.introspect import Schema, get_live_schema
+    from ch_migrate.introspect import get_live_schema
 
-    env_config = _env_config_or_fail(environment)
-    database = env_config["database"]
-
-    try:
-        client = get_client(env_config)
-    except Exception as e:
-        ui.fail(f"Could not connect to {environment}: {e}")
-
+    client, database = _client_or_fail(environment)
     ui.step(f"Capturing the schema of {environment} ({database})")
 
     try:
@@ -1061,21 +574,12 @@ def snapshot(environment: str, exclude: tuple[str, ...], include_filter: tuple[s
     timestamp = datetime.now().strftime("%Y%m%d_%H%M%S")
     snapshot_dir = Path.cwd() / "migrations" / "sql" / "snapshots" / timestamp
 
-    # Flatten all exclude patterns (support comma-separated within a single --exclude)
-    exclude_patterns = []
-    for pat in exclude:
-        exclude_patterns.extend(p.strip() for p in pat.split(",") if p.strip())
-
-    include_patterns = []
-    for pat in include_filter:
-        include_patterns.extend(p.strip() for p in pat.split(",") if p.strip())
+    exclude_patterns = _split_patterns(exclude)
+    include_patterns = _split_patterns(include_filter)
 
     def should_include(name: str) -> bool:
-        if include_patterns and not any(fnmatch.fnmatch(name, p) for p in include_patterns):
-            return False
-        if any(fnmatch.fnmatch(name, p) for p in exclude_patterns):
-            return False
-        return True
+        included = not include_patterns or any(fnmatch.fnmatch(name, p) for p in include_patterns)
+        return included and not any(fnmatch.fnmatch(name, p) for p in exclude_patterns)
 
     # Write DDL files organized by type
     type_map = {
@@ -1096,7 +600,7 @@ def snapshot(environment: str, exclude: tuple[str, ...], include_filter: tuple[s
                 continue
             type_dir = snapshot_dir / type_name
             type_dir.mkdir(parents=True, exist_ok=True)
-            ddl = obj.raw_ddl if obj.raw_ddl else f"-- No DDL captured for {name}\n"
+            ddl = obj.raw_ddl or f"-- No DDL captured for {name}\n"
             (type_dir / f"{name}.sql").write_text(ddl)
             count += 1
         counts[type_name] = count
@@ -1109,6 +613,437 @@ def snapshot(environment: str, exclude: tuple[str, ...], include_filter: tuple[s
         counts,
         excluded=excluded_count,
     )
+
+
+@dataclass(frozen=True)
+class _MigrationState:
+    env_config: dict[str, Any]
+    graph: RevisionGraph
+    applied: set[str] | None  # None when the database could not be read
+    db_error: str | None
+    heads: set[str]
+
+
+@dataclass(frozen=True)
+class _LintScope:
+    """What a runtime lint checks against; empty for a static lint."""
+
+    client: Any = None
+    database: str | None = None
+    revisions: set[str] | None = None
+
+
+def _require_current_env() -> None:
+    from ch_migrate.alembic_env import has_current_env
+
+    if has_current_env(Path.cwd() / "migrations" / "env.py"):
+        return
+    raise ui.Failure(
+        "This project's migrations/env.py is from ch-migrate 0.x.",
+        "Run `ch-migrate upgrade-env`.",
+    )
+
+
+def _refuse_irreversible_downgrade(environment: str, target: str) -> None:
+    from ch_migrate.connection import get_migration_state
+    from ch_migrate.downgrade import irreversible_reason, revisions_to_revert
+    from ch_migrate.rebase import build_revision_graph
+
+    try:
+        env_config = get_env_config(environment, Path.cwd() / "config.yaml")
+        heads = get_migration_state(env_config).heads
+    except Exception:
+        return  # `up`/`down` report configuration and connection errors themselves.
+    graph = build_revision_graph(Path.cwd() / "migrations" / "versions")
+    revisions = revisions_to_revert(graph, heads, target)
+    if revisions is None:
+        ui.warn("The downgrade range is unknown; relying on each migration's own refusal.")
+        return
+    reasons = {rev: irreversible_reason(graph, rev) for rev in revisions}
+    if any(reason is not None for reason in reasons.values()):
+        _report_irreversible_range(environment, graph, reasons)
+        sys.exit(1)
+
+
+def _report_irreversible_range(
+    environment: str, graph: RevisionGraph, reasons: dict[str, str | None]
+) -> None:
+    """Show every migration the downgrade would revert, newest first, marking which can't be.
+
+    Listing the whole range keeps it clear that only the marked migrations are
+    irreversible, not everything the downgrade touches.
+    """
+    blocked = [rev for rev, reason in reasons.items() if reason is not None]
+    if len(reasons) == 1:
+        summary = "The migration it would revert is irreversible:"
+    else:
+        verb = "is" if len(blocked) == 1 else "are"
+        summary = (
+            f"Of the {len(reasons)} migrations it would revert, {len(blocked)} {verb} irreversible:"
+        )
+    ui.error(f"Downgrade refused; nothing was run. {summary}")
+    for rev, reason in reasons.items():
+        name = graph.migrations[rev].description or ""
+        marker, status = (
+            ("✗", f"irreversible: {reason}") if reason is not None else (" ", "reversible")
+        )
+        ui.detail(f"{marker} {rev[:8]}  {name}  ({status})", stderr=True)
+    newest_blocked = blocked[0]
+    above = list(reasons).index(newest_blocked)
+    if above:
+        ui.hint(
+            f"Run `ch-migrate down {environment} -r {newest_blocked[:8]}` to revert only the "
+            f"{ui.counted(above, 'migration')} above {newest_blocked[:8]}.",
+            stderr=True,
+        )
+    if len(blocked) == 1:
+        fix = f"To revert {newest_blocked[:8]}, write its downgrade and remove its irreversible marker"
+    else:
+        fix = "To revert them, write their downgrades and remove their irreversible markers"
+    ui.hint(f"{fix} in a reviewed change.", stderr=True)
+
+
+def _load_migration_state(environment: str) -> _MigrationState:
+    """Local revision graph plus what the database says is applied."""
+    from ch_migrate.connection import get_migration_state
+    from ch_migrate.rebase import build_revision_graph
+
+    env_config = _env_config_or_fail(environment)
+    graph = build_revision_graph(_versions_dir_or_fail())
+    try:
+        state = get_migration_state(env_config)
+        heads = state.heads
+        if warning := state.version_table.warning():
+            ui.warn(warning)
+    except Exception as e:
+        return _MigrationState(env_config, graph, None, str(e), set())
+    applied: set[str] = set()
+    unknown = [head for head in heads if head not in graph.migrations]
+    for head in heads:
+        if head in graph.migrations:
+            applied.update(graph.walk_to_root(head))
+    for head in unknown:
+        ui.warn(f"The database is at {head[:12]}, which is not in your local migration files.")
+    if unknown:
+        ui.warn("Applied status may be incomplete; pull the missing revisions.")
+    return _MigrationState(env_config, graph, applied, None, heads)
+
+
+def _client_or_fail(environment: str) -> tuple[Any, str]:
+    """The environment's client and database; exits when it can't connect."""
+    from ch_migrate.connection import get_client
+
+    env_config = _env_config_or_fail(environment)
+    database = env_config["database"]
+    try:
+        return get_client(env_config), database
+    except Exception as e:
+        ui.fail(f"Could not connect to {environment}: {e}")
+
+
+def _env_config_or_fail(environment: str) -> dict[str, Any]:
+    try:
+        return get_env_config(environment, Path.cwd() / "config.yaml")
+    except Exception as e:
+        if click.get_current_context().params.get("json_output"):
+            command_failure(f"Error loading config: {e}")
+        ui.fail(f"Could not load config: {e}")
+
+
+def _versions_dir_or_fail() -> Path:
+    versions_dir = Path.cwd() / "migrations" / "versions"
+    if not versions_dir.exists():
+        if click.get_current_context().params.get("json_output"):
+            command_failure("Error: migrations/versions/ not found")
+        ui.fail("migrations/versions/ not found.", "Run `ch-migrate init` to create a project.")
+    return versions_dir
+
+
+def _split_patterns(options: tuple[str, ...]) -> list[str]:
+    """Every pattern the options name, in order; one option may hold several, comma-separated."""
+    return [p.strip() for option in options for p in option.split(",") if p.strip()]
+
+
+def _check_new_options(options: NewOptions) -> None:
+    problems = []
+    if len(options.named_objects()) > 1:
+        problems.append("use only one of --table, --view and --dict")
+    if options.exchange and not options.table_name:
+        problems.append("--exchange requires --table")
+    if options.exchange and options.python_migration:
+        problems.append("--exchange cannot be combined with --python")
+    if options.irreversible_reason is not None:
+        if options.exchange or options.python_migration:
+            problems.append("--irreversible cannot be combined with --python or --exchange")
+        if not options.irreversible_reason.strip():
+            problems.append("--irreversible needs a non-empty reason")
+    for problem in problems:
+        ui.error(problem)
+    if problems:
+        sys.exit(1)
+
+
+def _create_sql_first_migration(migration_path: Path, options: NewOptions) -> None:
+    from ch_migrate.authoring import read_revision_header, render_revision, write_sql_files
+    from ch_migrate.revision_files import write_revision
+
+    header = read_revision_header(migration_path)
+    files = write_sql_files(Path.cwd() / "migrations" / "sql", header, options)
+    write_revision(migration_path, render_revision(header, files, options.irreversible_reason))
+    ui.success(f"Created migration {header.revision[:8]}  {header.message}")
+    ui.detail(f"migrations/sql/{files.upgrade}")
+    if files.downgrade:
+        ui.detail(f"migrations/sql/{files.downgrade}")
+        ui.hint("Write the SQL in these files; the revision needs no edits.")
+    else:
+        ui.hint("Write the SQL in this file; the revision needs no edits.")
+        ui.hint("It is marked irreversible, so `ch-migrate down` will refuse to revert it.")
+
+
+def _create_python_migration(migration_path: Path, options: NewOptions) -> None:
+    from ch_migrate.authoring import read_revision_header
+
+    header = read_revision_header(migration_path)
+    ui.success(f"Created migration {header.revision[:8]}  {header.message}")
+    ui.detail(str(migration_path.relative_to(Path.cwd())))
+    named = options.named_objects()
+    if named:
+        object_type, object_name = named[0]
+        sql_path = _create_sql_file(object_name, object_type, header.revision)
+        if sql_path:
+            ui.detail(str(sql_path.relative_to(Path.cwd())))
+    ui.hint("Write upgrade() and downgrade() in the revision file.")
+
+
+def _create_exchange_scaffold(environment: str, table_name: str, migration_path: Path) -> None:
+    """Create EXCHANGE TABLES migration scaffold.
+
+    Rewrites the alembic-generated migration with the EXCHANGE pattern
+    and creates a SQL history file for the shadow table.
+    """
+    from ch_migrate.scaffold import (
+        fetch_current_ddl,
+        find_dependent_dictionaries,
+        generate_exchange_sql,
+        rewrite_migration_file,
+    )
+
+    match = re.search(r'revision = ["\'](\w+)["\']', migration_path.read_text())
+    revision = match.group(1) if match else ""
+    config_path = Path.cwd() / "config.yaml"
+
+    # Try to connect to live DB for current DDL and dict detection
+    current_ddl: str | None = None
+    dict_names: list[str] = []
+    try:
+        env_config = get_env_config(environment, config_path)
+        current_ddl = fetch_current_ddl(env_config, table_name)
+        if current_ddl:
+            ui.detail(f"Fetched the current DDL for {table_name}")
+        dict_names = find_dependent_dictionaries(env_config, table_name)
+        if dict_names:
+            ui.detail(f"Found dependent dictionaries: {', '.join(dict_names)}")
+    except Exception:
+        ui.warn("Could not connect to the database; the scaffold uses placeholder DDL.")
+
+    # Create SQL history file with shadow table DDL
+    sql_content = generate_exchange_sql(table_name, current_ddl)
+    sql_path = _create_sql_file(table_name, "table", revision)
+    if sql_path:
+        sql_path.write_text(sql_content)
+
+        # Rewrite the migration .py with EXCHANGE pattern
+        rel_sql = str(sql_path.relative_to(Path.cwd() / "migrations" / "sql"))
+        rewrite_migration_file(migration_path, table_name, rel_sql, dict_names or None)
+        ui.success(f"Created EXCHANGE TABLES migration {revision[:8]} for {table_name}")
+        ui.detail(str(migration_path.relative_to(Path.cwd())))
+        ui.detail(str(sql_path.relative_to(Path.cwd())))
+        ui.hint("Edit the shadow table's CREATE statement in the SQL file.")
+
+
+def _create_sql_file(name: str, object_type: str, revision: str) -> Path | None:
+    """Create SQL history file for a migration.
+
+    Args:
+        name: Object name (e.g., "users")
+        object_type: One of "table", "view", "dictionary"
+        revision: Alembic revision ID
+
+    Returns:
+        Path to created file, or None if failed
+    """
+    # Determine directory (tables, views, dictionaries)
+    type_dir = f"{object_type}s" if object_type != "dictionary" else "dictionaries"
+    sql_dir = Path.cwd() / "migrations" / "sql" / "history" / type_dir / name
+    sql_dir.mkdir(parents=True, exist_ok=True)
+
+    # Use datetime prefix for ordering (matches alembic's file_template format)
+    now = datetime.now()
+    date_prefix = now.strftime("%Y_%m_%d_%H%M")
+
+    # Create SQL file with minimal header
+    sql_file = sql_dir / f"{date_prefix}_{revision}.sql"
+    template = f"""-- {name} {object_type}
+-- Migration: {revision}
+-- Created: {now.strftime("%Y-%m-%d %H:%M")}
+
+"""
+    sql_file.write_text(template)
+    return sql_file
+
+
+def _find_migration_file(alembic_stdout: str) -> Path | None:
+    """Find the migration .py file path from alembic output."""
+    match = re.search(r"Generating (.+?\.py)", alembic_stdout, re.DOTALL)
+    if not match:
+        return None
+    file_path = re.sub(r"\n\s*", "", match.group(1))
+    path = Path(file_path)
+    return path if path.exists() else None
+
+
+def _deployed_head(environment: str) -> str:
+    """The revision `alembic current` reports for this environment."""
+    explicit = "Use `--onto REVISION` to name the target explicitly."
+    result = run_alembic(environment, ["current"])
+    if result.returncode != 0:
+        ui.fail(f"Could not read the current revision: {alembic_failure(result)}", explicit)
+    # Format: "abc123 (head)" or "abc123"
+    current = re.search(r"(\w{4,})", result.stdout)
+    if current is None:
+        ui.fail("Could not parse the current revision from Alembic's output.", explicit)
+    return current.group(1)
+
+
+def _lint_config(config_path: Path) -> LintConfig:
+    from ch_migrate.config import load_config
+    from ch_migrate.lint import LintConfig
+
+    if not config_path.exists():
+        return LintConfig()
+    try:
+        return LintConfig.from_config(load_config(config_path))
+    except Exception as error:
+        raise ui.Failure(f"Invalid lint configuration: {error}") from error
+
+
+_SNAPSHOT_TYPE_DIRS = {
+    "tables": "table",
+    "views": "view",
+    "materialized_views": "materialized_view",
+    "dictionaries": "dictionary",
+}
+
+
+def _lint_scope(environment: str, versions_dir: Path) -> _LintScope:
+    """The environment's pending revisions and a client for the live checks."""
+    from ch_migrate.connection import get_client, get_migration_state
+    from ch_migrate.rebase import build_revision_graph
+    from ch_migrate.statements import pending_revisions
+
+    try:
+        env_config = get_env_config(environment, Path.cwd() / "config.yaml")
+        revisions = pending_revisions(
+            build_revision_graph(versions_dir), get_migration_state(env_config).heads
+        )
+        return _LintScope(get_client(env_config), env_config["database"], revisions)
+    except Exception as e:
+        message = f"Could not work out the pending revisions for {environment}: {e}"
+        if click.get_current_context().params.get("json_output"):
+            command_failure(message)
+        ui.fail(message)
+
+
+def _run_lint(versions_dir: Path, lint_config: LintConfig, scope: _LintScope) -> LintReport:
+    from ch_migrate.lint import lint_migrations
+
+    try:
+        return lint_migrations(
+            versions_dir,
+            config=lint_config,
+            client=scope.client,
+            database=scope.database,
+            revisions=scope.revisions,
+        )
+    except (OSError, SyntaxError, ValueError) as e:
+        if click.get_current_context().params.get("json_output"):
+            command_failure(str(e))
+        ui.fail(str(e))
+    finally:
+        if scope.client is not None:
+            scope.client.close()
+
+
+def _latest_snapshot(environment: str) -> Path:
+    """The last snapshot directory by name; it is not matched to the environment."""
+    snapshots_base = Path.cwd() / "migrations" / "sql" / "snapshots"
+    dirs = sorted(snapshots_base.iterdir()) if snapshots_base.exists() else []
+    if not dirs:
+        if click.get_current_context().params.get("json_output"):
+            command_failure(f"No snapshots found. Run `ch-migrate snapshot {environment}` first.")
+        ui.fail("No snapshots found.", f"Run `ch-migrate snapshot {environment}` first.")
+    return dirs[-1]
+
+
+def _snapshot_schema(snap_path: Path, database: str) -> Schema:
+    """Load the CREATE statements a snapshot directory holds."""
+    from ch_migrate.introspect import VERSION_TABLE, Schema
+
+    local_schema = Schema(database=database)
+    schema_attrs = {
+        "table": local_schema.tables,
+        "view": local_schema.views,
+        "materialized_view": local_schema.materialized_views,
+        "dictionary": local_schema.dictionaries,
+    }
+    for dir_name, obj_type in _SNAPSHOT_TYPE_DIRS.items():
+        type_path = snap_path / dir_name
+        if not type_path.exists():
+            continue
+        for sql_file in sorted(type_path.glob("*.sql")):
+            name = sql_file.stem
+            if name == VERSION_TABLE:
+                continue  # older snapshots captured Alembic's own table
+            schema_attrs[obj_type][name] = _snapshot_object(obj_type, name, sql_file.read_text())
+    return local_schema
+
+
+def _snapshot_object(obj_type: str, name: str, ddl: str) -> Any:
+    """Parse one object's DDL, or keep the raw DDL when it can't be parsed."""
+    from ch_migrate.introspect import (
+        DictDefinition,
+        MVDefinition,
+        TableDefinition,
+        ViewDefinition,
+        parse_create_statement,
+    )
+
+    parsed = parse_create_statement(ddl)
+    if parsed:
+        return parsed
+    fallback_types = {
+        "table": lambda: TableDefinition(name=name, engine="", raw_ddl=ddl),
+        "view": lambda: ViewDefinition(name=name, select_query="", raw_ddl=ddl),
+        "materialized_view": lambda: MVDefinition(name=name, raw_ddl=ddl),
+        "dictionary": lambda: DictDefinition(name=name, raw_ddl=ddl),
+    }
+    return fallback_types[obj_type]()
+
+
+def _live_schema(env_config: dict[str, Any], environment: str) -> Schema:
+    from ch_migrate.connection import get_client
+    from ch_migrate.introspect import get_live_schema
+
+    try:
+        client = get_client(env_config)
+        try:
+            return get_live_schema(client, env_config["database"])
+        finally:
+            client.close()
+    except Exception as e:
+        if click.get_current_context().params.get("json_output"):
+            command_failure(f"Error connecting to {environment}: {e}")
+        ui.fail(f"Could not read the live schema from {environment}: {e}")
 
 
 main.add_command(init)

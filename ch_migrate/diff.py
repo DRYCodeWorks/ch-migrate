@@ -4,13 +4,21 @@ from __future__ import annotations
 
 from dataclasses import dataclass, field
 from enum import Enum
-from typing import Literal
+from typing import Any, Literal
 
 from ch_migrate.introspect import (
     ColumnDefinition,
     Schema,
     TableDefinition,
 )
+
+
+@dataclass
+class SchemaDiff:
+    name: str
+    obj_type: str  # "table", "view", "materialized_view", "dictionary"
+    status: DiffStatus
+    field_diffs: list[FieldDiff] = field(default_factory=list)
 
 
 class DiffStatus(str, Enum):
@@ -28,86 +36,69 @@ class FieldDiff:
     message: str
 
 
-@dataclass
-class SchemaDiff:
-    name: str
-    obj_type: str  # "table", "view", "materialized_view", "dictionary"
-    status: DiffStatus
-    field_diffs: list[FieldDiff] = field(default_factory=list)
+# The column fields compared, in order: attribute, its name in a message, and whether the
+# message shows both values.
+_COLUMN_FIELDS = (
+    ("type", "type", True),
+    ("default_kind", "default kind", False),
+    ("default_expr", "default expression", False),
+    ("codec", "codec", True),
+)
 
 
-def _compare_columns(
-    local_cols: list[ColumnDefinition],
-    remote_cols: list[ColumnDefinition],
-) -> list[FieldDiff]:
-    """Compare column lists field-by-field."""
-    diffs: list[FieldDiff] = []
-    local_map = {c.name: c for c in local_cols}
-    remote_map = {c.name: c for c in remote_cols}
+def compare_schemas(local: Schema, live: Schema) -> list[SchemaDiff]:
+    """Compare two Schema objects and return a list of differences.
 
-    all_names = dict.fromkeys([c.name for c in local_cols] + [c.name for c in remote_cols])
+    Args:
+        local: Schema from local snapshot files.
+        live: Schema from the live database.
 
-    for name in all_names:
-        local_col = local_map.get(name)
-        remote_col = remote_map.get(name)
+    Returns:
+        List of SchemaDiff objects. Empty list means schemas are in sync.
+    """
+    results: list[SchemaDiff] = []
 
-        if local_col and not remote_col:
-            diffs.append(
-                FieldDiff(
-                    field_name=f"column '{name}'",
-                    local_value=local_col.type,
-                    remote_value=None,
-                    message=f"column '{name}' {local_col.type} is in the snapshot but not in the database",
-                )
+    type_map: list[tuple[str, dict, dict]] = [
+        ("table", local.tables, live.tables),
+        ("view", local.views, live.views),
+        ("materialized_view", local.materialized_views, live.materialized_views),
+        ("dictionary", local.dictionaries, live.dictionaries),
+    ]
+
+    for obj_type, local_objs, live_objs in type_map:
+        for name in dict.fromkeys([*local_objs, *live_objs]):
+            local_obj = local_objs.get(name)
+            live_obj = live_objs.get(name)
+            field_diffs: list[FieldDiff] = []
+
+            if local_obj and not live_obj:
+                status = DiffStatus.LOCAL_ONLY
+            elif live_obj and not local_obj:
+                status = DiffStatus.REMOTE_ONLY
+            else:
+                # Both exist — compare
+                field_diffs = _field_diffs(obj_type, local_obj, live_obj)
+                status = DiffStatus.MODIFIED if field_diffs else DiffStatus.IN_SYNC
+
+            results.append(
+                SchemaDiff(name=name, obj_type=obj_type, status=status, field_diffs=field_diffs)
             )
-        elif remote_col and not local_col:
-            diffs.append(
-                FieldDiff(
-                    field_name=f"column '{name}'",
-                    local_value=None,
-                    remote_value=remote_col.type,
-                    message=f"column '{name}' {remote_col.type} is in the database but not in the snapshot",
-                )
-            )
-        elif local_col and remote_col:
-            if local_col.type != remote_col.type:
-                diffs.append(
-                    FieldDiff(
-                        field_name=f"column '{name}' type",
-                        local_value=local_col.type,
-                        remote_value=remote_col.type,
-                        message=f"column '{name}' type differs: {local_col.type} vs {remote_col.type}",
-                    )
-                )
-            if local_col.default_kind != remote_col.default_kind:
-                diffs.append(
-                    FieldDiff(
-                        field_name=f"column '{name}' default_kind",
-                        local_value=local_col.default_kind,
-                        remote_value=remote_col.default_kind,
-                        message=f"column '{name}' default kind differs",
-                    )
-                )
-            if local_col.default_expr != remote_col.default_expr:
-                diffs.append(
-                    FieldDiff(
-                        field_name=f"column '{name}' default_expr",
-                        local_value=local_col.default_expr,
-                        remote_value=remote_col.default_expr,
-                        message=f"column '{name}' default expression differs",
-                    )
-                )
-            if local_col.codec != remote_col.codec:
-                diffs.append(
-                    FieldDiff(
-                        field_name=f"column '{name}' codec",
-                        local_value=local_col.codec,
-                        remote_value=remote_col.codec,
-                        message=f"column '{name}' codec differs: {local_col.codec} vs {remote_col.codec}",
-                    )
-                )
 
-    return diffs
+    return results
+
+
+def _field_diffs(obj_type: str, local_obj: Any, live_obj: Any) -> list[FieldDiff]:
+    """How one object's two definitions differ: a table's fields, else its raw DDL."""
+    if (
+        obj_type == "table"
+        and isinstance(local_obj, TableDefinition)
+        and isinstance(live_obj, TableDefinition)
+    ):
+        return _compare_tables(local_obj, live_obj)
+    # Fallback to raw DDL comparison for views, MVs, dicts
+    local_ddl = getattr(local_obj, "raw_ddl", "")
+    live_ddl = getattr(live_obj, "raw_ddl", "")
+    return _compare_raw_ddl(local_ddl, live_ddl)
 
 
 def _compare_tables(local: TableDefinition, remote: TableDefinition) -> list[FieldDiff]:
@@ -175,13 +166,63 @@ def _compare_tables(local: TableDefinition, remote: TableDefinition) -> list[Fie
     return diffs
 
 
-def _normalize_ddl(raw: str) -> str:
-    """Normalize raw DDL for fallback string comparison."""
-    import re
+def _compare_columns(
+    local_cols: list[ColumnDefinition],
+    remote_cols: list[ColumnDefinition],
+) -> list[FieldDiff]:
+    """Compare column lists field-by-field."""
+    diffs: list[FieldDiff] = []
+    local_map = {c.name: c for c in local_cols}
+    remote_map = {c.name: c for c in remote_cols}
 
-    s = raw.strip()
-    s = re.sub(r"\s+", " ", s)
-    return s
+    all_names = dict.fromkeys([c.name for c in local_cols] + [c.name for c in remote_cols])
+
+    for name in all_names:
+        local_col = local_map.get(name)
+        remote_col = remote_map.get(name)
+
+        if local_col and not remote_col:
+            diffs.append(
+                FieldDiff(
+                    field_name=f"column '{name}'",
+                    local_value=local_col.type,
+                    remote_value=None,
+                    message=f"column '{name}' {local_col.type} is in the snapshot but not in the database",
+                )
+            )
+        elif remote_col and not local_col:
+            diffs.append(
+                FieldDiff(
+                    field_name=f"column '{name}'",
+                    local_value=None,
+                    remote_value=remote_col.type,
+                    message=f"column '{name}' {remote_col.type} is in the database but not in the snapshot",
+                )
+            )
+        elif local_col and remote_col:
+            diffs.extend(_column_diffs(name, local_col, remote_col))
+
+    return diffs
+
+
+def _column_diffs(
+    name: str, local_col: ColumnDefinition, remote_col: ColumnDefinition
+) -> list[FieldDiff]:
+    """How one column's two definitions differ, field by field in _COLUMN_FIELDS order."""
+    diffs: list[FieldDiff] = []
+    for attr, what, with_values in _COLUMN_FIELDS:
+        mine, theirs = getattr(local_col, attr), getattr(remote_col, attr)
+        if mine != theirs:
+            values = f": {mine} vs {theirs}" if with_values else ""
+            diffs.append(
+                FieldDiff(
+                    field_name=f"column '{name}' {attr}",
+                    local_value=mine,
+                    remote_value=theirs,
+                    message=f"column '{name}' {what} differs{values}",
+                )
+            )
+    return diffs
 
 
 def _compare_raw_ddl(local_ddl: str, remote_ddl: str) -> list[FieldDiff]:
@@ -198,80 +239,10 @@ def _compare_raw_ddl(local_ddl: str, remote_ddl: str) -> list[FieldDiff]:
     return []
 
 
-def compare_schemas(local: Schema, live: Schema) -> list[SchemaDiff]:
-    """Compare two Schema objects and return a list of differences.
+def _normalize_ddl(raw: str) -> str:
+    """Normalize raw DDL for fallback string comparison."""
+    import re
 
-    Args:
-        local: Schema from local snapshot files.
-        live: Schema from the live database.
-
-    Returns:
-        List of SchemaDiff objects. Empty list means schemas are in sync.
-    """
-    results: list[SchemaDiff] = []
-
-    type_map: list[tuple[str, dict, dict]] = [
-        ("table", local.tables, live.tables),
-        ("view", local.views, live.views),
-        ("materialized_view", local.materialized_views, live.materialized_views),
-        ("dictionary", local.dictionaries, live.dictionaries),
-    ]
-
-    for obj_type, local_objs, live_objs in type_map:
-        all_names = dict.fromkeys(list(local_objs.keys()) + list(live_objs.keys()))
-
-        for name in all_names:
-            local_obj = local_objs.get(name)
-            live_obj = live_objs.get(name)
-
-            if local_obj and not live_obj:
-                results.append(
-                    SchemaDiff(
-                        name=name,
-                        obj_type=obj_type,
-                        status=DiffStatus.LOCAL_ONLY,
-                    )
-                )
-            elif live_obj and not local_obj:
-                results.append(
-                    SchemaDiff(
-                        name=name,
-                        obj_type=obj_type,
-                        status=DiffStatus.REMOTE_ONLY,
-                    )
-                )
-            else:
-                # Both exist — compare
-                field_diffs: list[FieldDiff] = []
-
-                if (
-                    obj_type == "table"
-                    and isinstance(local_obj, TableDefinition)
-                    and isinstance(live_obj, TableDefinition)
-                ):
-                    field_diffs = _compare_tables(local_obj, live_obj)
-                else:
-                    # Fallback to raw DDL comparison for views, MVs, dicts
-                    local_ddl = getattr(local_obj, "raw_ddl", "")
-                    live_ddl = getattr(live_obj, "raw_ddl", "")
-                    field_diffs = _compare_raw_ddl(local_ddl, live_ddl)
-
-                if field_diffs:
-                    results.append(
-                        SchemaDiff(
-                            name=name,
-                            obj_type=obj_type,
-                            status=DiffStatus.MODIFIED,
-                            field_diffs=field_diffs,
-                        )
-                    )
-                else:
-                    results.append(
-                        SchemaDiff(
-                            name=name,
-                            obj_type=obj_type,
-                            status=DiffStatus.IN_SYNC,
-                        )
-                    )
-
-    return results
+    s = raw.strip()
+    s = re.sub(r"\s+", " ", s)
+    return s

@@ -56,13 +56,6 @@ def revisions_to_revert(graph: RevisionGraph, heads: set[str], target: str) -> l
     return _applied_newest_first(graph, heads, keep=_applied(graph, {revision}))
 
 
-def _applied(graph: RevisionGraph, heads: set[str]) -> set[str]:
-    applied: set[str] = set()
-    for head in heads:
-        applied.update(graph.walk_to_root(head))
-    return applied
-
-
 def _applied_newest_first(graph: RevisionGraph, heads: set[str], keep: set[str]) -> list[str]:
     """Applied revisions not in `keep`, ordered so children come before parents."""
     remaining = _applied(graph, heads) - keep
@@ -78,6 +71,13 @@ def _applied_newest_first(graph: RevisionGraph, heads: set[str], keep: set[str])
         ordered.extend(leaves)
         remaining -= set(leaves)
     return ordered
+
+
+def _applied(graph: RevisionGraph, heads: set[str]) -> set[str]:
+    applied: set[str] = set()
+    for head in heads:
+        applied.update(graph.walk_to_root(head))
+    return applied
 
 
 def _walk_back(graph: RevisionGraph, heads: set[str], steps: int) -> list[str] | None:

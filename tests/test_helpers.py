@@ -11,6 +11,7 @@ from ch_migrate.helpers import (
     _parse_source_table,
     create_dictionary,
     get_cluster,
+    get_config_value,
     get_db,
     on_cluster,
     read_sql,
@@ -209,3 +210,13 @@ class TestCreateDictionary:
         with pytest.raises(ValueError, match="CH_<ENV>_DICT_READER_PASSWORD"):
             create_dictionary("dict.sql")
         assert executed == []
+
+
+def test_get_config_value_is_deprecated_but_still_reads_the_environment(monkeypatch):
+    monkeypatch.setenv("CH_TEST_CONFIG_VALUE", "set")
+    with pytest.warns(FutureWarning, match="get_config_value is deprecated") as caught:
+        assert get_config_value("CH_TEST_CONFIG_VALUE") == "set"
+    assert caught[0].filename == __file__  # the warning names the caller's line
+    with pytest.warns(FutureWarning):
+        assert get_config_value("CH_TEST_CONFIG_VALUE_UNSET") is None
+

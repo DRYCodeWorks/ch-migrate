@@ -27,7 +27,7 @@ from ch_migrate.secrets import (  # hide_secrets is re-exported for the access c
     get_secret,
     hide_secrets,
 )
-from ch_migrate.sql import clean_database_error
+from ch_migrate.sql import clean_database_error, first_error_line
 
 # The oldest ClickHouse the live access commands run on (design note, Decision 11).
 MINIMUM_VERSION = (25, 8)
@@ -126,9 +126,7 @@ def server_errors() -> Iterator[None]:
     try:
         yield
     except ClickHouseError as error:
-        lines = str(error).strip().splitlines()
-        reason = clean_database_error(lines[0]) if lines else type(error).__name__
-        raise AccessError(reason) from error
+        raise AccessError(first_error_line(error)) from error
 
 
 def server_message(error: Exception) -> str:
@@ -146,6 +144,13 @@ def server_message(error: Exception) -> str:
     if names and f"({names[-1]})" not in text:
         text = f"{text.removesuffix(' Log:')} ({names[-1]})"
     return text
+
+
+def stopped_reason(error: Exception) -> str:
+    """Why a command stopped, with no secret in it: an `AccessError`'s own text, else the
+    error's type and text."""
+    reason = str(error) if isinstance(error, AccessError) else f"{type(error).__name__}: {error}"
+    return hide_secrets(reason)
 
 
 def read_secret(settings: ProjectSettings, name: str) -> str:

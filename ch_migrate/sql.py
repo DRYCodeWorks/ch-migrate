@@ -118,6 +118,12 @@ def split_statements(sql: str) -> list[Statement]:
     return statements
 
 
+def first_error_line(error: BaseException) -> str:
+    """The error's first line, cleaned as `clean_database_error` does, or its type's name."""
+    lines = str(error).strip().splitlines()
+    return clean_database_error(lines[0]) if lines else type(error).__name__
+
+
 def clean_database_error(message: str) -> str:
     """Drop the driver's "Orig exception:" wrapper and the trailing server version."""
     message = re.sub(r"^Orig exception:\s*", "", message.strip())
@@ -135,8 +141,7 @@ def _database_reason(exc: Exception) -> str:
             return str(current)
         seen.add(id(current))
         current = getattr(current, "orig", None) or current.__cause__
-    lines = str(exc).strip().splitlines()
-    return clean_database_error(lines[0]) if lines else type(exc).__name__
+    return first_error_line(exc)
 
 
 def _statement_ends(sql: str) -> Iterator[int]:
@@ -150,6 +155,32 @@ def _statement_ends(sql: str) -> Iterator[int]:
         if sql[i] == ";":
             yield i
         i += 1
+
+
+def _leading_comments(chunk: str) -> tuple[int, list[str]]:
+    """Skip whitespace and comments at the start of chunk.
+
+    Returns the offset of the first SQL character and the comment texts seen,
+    keeping only the comments in the contiguous block directly above the SQL.
+    """
+    comments: list[str] = []
+    i = 0
+    at_line_start = True  # a line comment consumes its own newline
+    while i < len(chunk):
+        run_end = i
+        while run_end < len(chunk) and chunk[run_end].isspace():
+            run_end += 1
+        newlines = chunk.count("\n", i, run_end)
+        if newlines >= (1 if at_line_start else 2):
+            comments = []  # a blank line separates a comment block from the SQL
+        i = run_end
+        end = _skip_quoted_or_comment(chunk, i) if i < len(chunk) else None
+        if end is None or chunk[i] in "'\"`$":
+            break
+        comments.extend(_comment_text(chunk[i:end]).splitlines())
+        at_line_start = chunk[end - 1] == "\n"
+        i = end
+    return i, comments
 
 
 def _skip_quoted_or_comment(sql: str, i: int) -> int | None:
@@ -185,32 +216,6 @@ def _end_of_quoted(sql: str, i: int, quote: str) -> int:
             return j + 1
         j += 1
     return len(sql)
-
-
-def _leading_comments(chunk: str) -> tuple[int, list[str]]:
-    """Skip whitespace and comments at the start of chunk.
-
-    Returns the offset of the first SQL character and the comment texts seen,
-    keeping only the comments in the contiguous block directly above the SQL.
-    """
-    comments: list[str] = []
-    i = 0
-    at_line_start = True  # a line comment consumes its own newline
-    while i < len(chunk):
-        run_end = i
-        while run_end < len(chunk) and chunk[run_end].isspace():
-            run_end += 1
-        newlines = chunk.count("\n", i, run_end)
-        if newlines >= (1 if at_line_start else 2):
-            comments = []  # a blank line separates a comment block from the SQL
-        i = run_end
-        end = _skip_quoted_or_comment(chunk, i) if i < len(chunk) else None
-        if end is None or chunk[i] in "'\"`$":
-            break
-        comments.extend(_comment_text(chunk[i:end]).splitlines())
-        at_line_start = chunk[end - 1] == "\n"
-        i = end
-    return i, comments
 
 
 def _comment_text(comment: str) -> str:

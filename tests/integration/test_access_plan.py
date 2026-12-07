@@ -20,7 +20,7 @@ from clickhouse_connect.driver.exceptions import DatabaseError
 from grant_rights import PrivilegeTree, gives_in_full
 
 from ch_migrate.access import profiles
-from ch_migrate.access.live import LOCAL_STORAGE, REPLICATED_STORAGE, Wanted, read_live
+from ch_migrate.access.live import LOCAL_STORAGE, REPLICATED_STORAGE, Reader, Wanted
 from ch_migrate.sql import split_statements
 
 pytestmark = pytest.mark.integration
@@ -640,7 +640,7 @@ def test_version_floor_show_and_plan_need_25_8(access_project):
 def test_local_storage_is_detected_and_read_once(clickhouse_cluster, tmp_path, monkeypatch):
     """Each node's own disk can't be behind itself, so a missing role is absent at once."""
     project = cluster_project(clickhouse_cluster, tmp_path, monkeypatch)
-    live = read_live(project.client, Wanted(()))
+    live = Reader(project.client).read(Wanted(()))
     assert (live.storage, live.may_lag) == (LOCAL_STORAGE, False)
     result = access(project, "plan", "it")
     assert result.exit_code == 1, result.output
@@ -655,7 +655,7 @@ def test_keeper_storage_is_detected_and_every_replica_is_read_at_once(
     """With users and roles in Keeper a replica may be behind, so every replica is read in
     one query. They agree that the role is missing, so it is absent with no wait (T8)."""
     project = cluster_project(clickhouse_cluster_keeper, tmp_path, monkeypatch)
-    live = read_live(project.client, Wanted(()))
+    live = Reader(project.client).read(Wanted(()))
     assert (live.storage, live.may_lag) == (REPLICATED_STORAGE, True)
     result = access(project, "plan", "it")
     assert result.exit_code == 1, result.output

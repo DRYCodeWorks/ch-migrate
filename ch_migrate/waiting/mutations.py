@@ -90,6 +90,57 @@ class MutationWaiter:
                     )
         return pending
 
+    def _snapshot(self, pending: list[_Row]) -> MutationProgress:
+        """The oldest pending mutation, as the display shows it."""
+        table, mutation = min(((row.table, row.mutation) for row in pending), key=_mutation_order)
+        rows = [row for row in pending if (row.table, row.mutation) == (table, mutation)]
+        # A replica that hasn't received the mutation has every part its peers report.
+        most = max((len(row.names) or row.parts for row in rows if not row.missing), default=0)
+        hosts = [
+            HostParts(row.host, row.names, most if row.missing else len(row.names) or row.parts)
+            for row in rows
+        ]
+        if self.budget.display.wants_bytes:
+            hosts = self._with_sizes(table, hosts)
+        return MutationProgress(f"{self.state.database}.{table}", mutation, tuple(hosts))
+
+    def _with_sizes(self, table: str, hosts: list[HostParts]) -> list[HostParts]:
+        # Parts never change size, so each is read once; only new names cost a query.
+        wanted = {(host.host, name) for host in hosts for name in host.names}
+        unknown = {name for _, name in wanted - self._part_sizes.keys()}
+        if unknown:
+            try:
+                self._part_sizes.update(self._read_sizes(table, unknown))
+            except DatabaseError as error:
+                self.budget.display.parts_only(_sizes_unreadable(error))
+                return hosts
+        sizes = self._part_sizes
+        return [
+            replace(
+                host,
+                sizes={n: sizes[(host.host, n)] for n in host.names if (host.host, n) in sizes},
+            )
+            for host in hosts
+        ]
+
+    def _read_sizes(self, table: str, names: set[str]) -> dict[tuple[str, str], int]:
+        cluster = self.state.health_cluster
+        source = "clusterAllReplicas({cluster:String}, system.parts)" if cluster else "system.parts"
+        rows = self.client.query(
+            f"SELECT materialize(hostName()), name, bytes_on_disk FROM {source} "
+            "WHERE database = {db:String} AND table = {table:String} AND active "
+            "AND has({names:Array(String)}, name)",
+            parameters={
+                "cluster": cluster,
+                "db": self.state.database,
+                "table": table,
+                "names": sorted(names),
+            },
+            settings=_cluster_settings() if cluster else None,
+        ).result_rows
+        shared = self._required_hosts(table) == (SHARED,)
+        return {(SHARED if shared else host, name): size for host, name, size in rows}
+
     def _required_hosts(self, table: str) -> tuple[str, ...] | None:
         """Hosts that must each report a mutation done; None means wherever it appears."""
         if table not in self._hosts:
@@ -143,57 +194,6 @@ class MutationWaiter:
             settings=_cluster_settings(),
         ).result_rows
         return tuple(sorted(host for (host,) in rows))
-
-    def _snapshot(self, pending: list[_Row]) -> MutationProgress:
-        """The oldest pending mutation, as the display shows it."""
-        table, mutation = min(((row.table, row.mutation) for row in pending), key=_mutation_order)
-        rows = [row for row in pending if (row.table, row.mutation) == (table, mutation)]
-        # A replica that hasn't received the mutation has every part its peers report.
-        most = max((len(row.names) or row.parts for row in rows if not row.missing), default=0)
-        hosts = [
-            HostParts(row.host, row.names, most if row.missing else len(row.names) or row.parts)
-            for row in rows
-        ]
-        if self.budget.display.wants_bytes:
-            hosts = self._with_sizes(table, hosts)
-        return MutationProgress(f"{self.state.database}.{table}", mutation, tuple(hosts))
-
-    def _with_sizes(self, table: str, hosts: list[HostParts]) -> list[HostParts]:
-        # Parts never change size, so each is read once; only new names cost a query.
-        wanted = {(host.host, name) for host in hosts for name in host.names}
-        unknown = {name for _, name in wanted - self._part_sizes.keys()}
-        if unknown:
-            try:
-                self._part_sizes.update(self._read_sizes(table, unknown))
-            except DatabaseError as error:
-                self.budget.display.parts_only(_sizes_unreadable(error))
-                return hosts
-        sizes = self._part_sizes
-        return [
-            replace(
-                host,
-                sizes={n: sizes[(host.host, n)] for n in host.names if (host.host, n) in sizes},
-            )
-            for host in hosts
-        ]
-
-    def _read_sizes(self, table: str, names: set[str]) -> dict[tuple[str, str], int]:
-        cluster = self.state.health_cluster
-        source = "clusterAllReplicas({cluster:String}, system.parts)" if cluster else "system.parts"
-        rows = self.client.query(
-            f"SELECT materialize(hostName()), name, bytes_on_disk FROM {source} "
-            "WHERE database = {db:String} AND table = {table:String} AND active "
-            "AND has({names:Array(String)}, name)",
-            parameters={
-                "cluster": cluster,
-                "db": self.state.database,
-                "table": table,
-                "names": sorted(names),
-            },
-            settings=_cluster_settings() if cluster else None,
-        ).result_rows
-        shared = self._required_hosts(table) == (SHARED,)
-        return {(SHARED if shared else host, name): size for host, name, size in rows}
 
 
 @dataclass(frozen=True)

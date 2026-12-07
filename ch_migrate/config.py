@@ -81,32 +81,12 @@ def get_env_config(env_name: str, config_path: Path) -> dict[str, Any]:
     )
     env_config["password"] = password  # Legacy field for backward compat
 
-    # Optional: admin password (for bootstrap)
-    env_config["admin_password"] = get_secret(
-        env_name,
-        "admin_password",
-        ssm_path=ssm_config.get("admin_password"),
-        aws_region=aws_region,
-        required=False,
-    )
-
-    # Optional: dict_reader password (for dictionaries)
-    env_config["dict_reader_password"] = get_secret(
-        env_name,
-        "dict_reader_password",
-        ssm_path=ssm_config.get("dict_reader_password"),
-        aws_region=aws_region,
-        required=False,
-    )
-
-    # Optional: MCP user password (for read-only access)
-    env_config["mcp_password"] = get_secret(
-        env_name,
-        "mcp_password",
-        ssm_path=ssm_config.get("mcp_password"),
-        aws_region=aws_region,
-        required=False,
-    )
+    # Optional: the admin password (for bootstrap), dict_reader's (for dictionaries) and the
+    # MCP user's (for read-only access)
+    for key in ("admin_password", "dict_reader_password", "mcp_password"):
+        env_config[key] = get_secret(
+            env_name, key, ssm_path=ssm_config.get(key), aws_region=aws_region, required=False
+        )
 
     # Pass through top-level hooks section (used by env.py for pre/post migrate)
     hooks_config = config.get("hooks")

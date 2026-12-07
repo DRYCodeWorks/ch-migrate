@@ -62,10 +62,6 @@ _DROPS = frozenset({"drop_user", "drop_role"})
 # The changes that set a user's password. When one fails, the user may be someone else's, with
 # their password, so it gets nothing more from this run.
 _SETS_PASSWORD = {"create_user": "create", "reset_password": "password reset"}
-# The changes to a role that take access from whoever holds it.
-_TAKES_ACCESS = frozenset(
-    {"revoke", "revoke_grant_option", "revoke_role", "revoke_admin_option", "replace", "drop_role"}
-)
 
 
 class Refusal(AccessError):
@@ -287,13 +283,14 @@ def _refuse_taking_from_the_login(client: Any, plan: Plan) -> None:
     with server_errors():
         rows = client.query(statement("apply", "current_roles")).named_results()
     held = {str(row["name"]) for row in rows}
+    # On a role, the gated changes and the drop take access from whoever holds it.
     taken = sorted(
         {
             change.entity.name
             for change in plan.changes
             if change.entity.kind == "role"
             and change.entity.name in held
-            and change.action in _TAKES_ACCESS
+            and change.action in _GATED | _DROPS
         }
     )
     if taken:
@@ -408,17 +405,17 @@ def _make(client: Any, writing: Writing, change: Change) -> list[Step]:
         return [Step(change, skipped=str(unkept), unkept=True)]
     if change.action == "best_effort":
         return [
-            Step(replace(change, grant=write.gives), failure=_send(client, writing, write))
+            Step(replace(change, grant=write.gives), failure=_send(client, write))
             for write in writes
         ]
     for write in writes:
-        failure = _send(client, writing, write)
+        failure = _send(client, write)
         if failure is not None:
             return [Step(change, failure=failure)]
     return [Step(change)]
 
 
-def _send(client: Any, writing: Writing, write: Write) -> str | None:
+def _send(client: Any, write: Write) -> str | None:
     """Send one statement: None when it ran, else the server's reason."""
     from clickhouse_connect.driver.exceptions import ClickHouseError
 
@@ -428,20 +425,14 @@ def _send(client: Any, writing: Writing, write: Write) -> str | None:
     try:
         send(write.sql, parameters=dict(write.parameters) or None, settings=dict(write.settings))
     except ClickHouseError as error:
-        return _reason(error, writing)
+        # The server's own message, with its error name, and no secret in it
+        return hide_secrets(server_message(error))
     return None
-
-
-def _reason(error: Exception, writing: Writing) -> str:
-    """The server's own message, with its error name, and no secret in it."""
-    return hide_secrets(server_message(error), writing.passwords.values())
 
 
 def _changes_to(roles: list[str]) -> str:
     """`a change to role a`, or `changes to roles a, b`."""
-    if len(roles) == 1:
-        return f"a change to role {roles[0]}"
-    return "changes to roles " + ", ".join(roles)
+    return ("a change to " if len(roles) == 1 else "changes to ") + _roles_named(roles)
 
 
 def _users(spec: AccessSpec) -> list[User]:

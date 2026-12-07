@@ -76,16 +76,6 @@ class _Source:
     lines: list[str]
 
 
-def _call_name(call: ast.Call) -> str:
-    if isinstance(call.func, ast.Name):
-        return call.func.id
-    if isinstance(call.func, ast.Attribute) and isinstance(call.func.value, ast.Name):
-        if call.func.attr in ("run_sql", "read_sql"):
-            return call.func.attr
-        return f"{call.func.value.id}.{call.func.attr}"
-    return ""
-
-
 def _sends_sql(call: ast.Call) -> bool:
     """`op.execute`, and `execute`/`exec_driver_sql` on a connection such as `op.get_bind()`."""
     return isinstance(call.func, ast.Attribute) and call.func.attr in ("execute", "exec_driver_sql")
@@ -132,6 +122,16 @@ def _inline_statements(
     return result
 
 
+def _call_name(call: ast.Call) -> str:
+    if isinstance(call.func, ast.Name):
+        return call.func.id
+    if isinstance(call.func, ast.Attribute) and isinstance(call.func.value, ast.Name):
+        if call.func.attr in ("run_sql", "read_sql"):
+            return call.func.attr
+        return f"{call.func.value.id}.{call.func.attr}"
+    return ""
+
+
 def _unreadable(
     call: ast.Call, source: _Source, direction: MigrationDirection
 ) -> MigrationStatement:
@@ -153,15 +153,21 @@ def _literal_sql(node: ast.AST, content: str) -> str | None:
         if isinstance(value, ast.Constant):
             pieces.append(value.value)
         elif isinstance(value, ast.FormattedValue):
-            # Before 3.12, f-string expression nodes carry wrong source positions.
-            segment = ast.get_source_segment(content, value.value) if _FSTRING_POSITIONS else None
-            expression = segment or ast.unparse(value.value)
-            conversion = "" if value.conversion == -1 else "!" + chr(value.conversion)
-            format_spec = ""
-            if value.format_spec is not None:
-                format_spec = ":" + (_literal_sql(value.format_spec, content) or "")
-            pieces.append("{" + expression + conversion + format_spec + "}")
+            pieces.append(_placeholder(value, content))
     return "".join(pieces)
+
+
+# style-ok: a format spec is an f-string too, so this calls _literal_sql back
+def _placeholder(value: ast.FormattedValue, content: str) -> str:
+    """An f-string expression as its `{expression!conversion:spec}` source."""
+    # Before 3.12, f-string expression nodes carry wrong source positions.
+    segment = ast.get_source_segment(content, value.value) if _FSTRING_POSITIONS else None
+    expression = segment or ast.unparse(value.value)
+    conversion = "" if value.conversion == -1 else "!" + chr(value.conversion)
+    format_spec = ""
+    if value.format_spec is not None:
+        format_spec = ":" + (_literal_sql(value.format_spec, content) or "")
+    return "{" + expression + conversion + format_spec + "}"
 
 
 def _is_text_call(node: ast.AST) -> bool:

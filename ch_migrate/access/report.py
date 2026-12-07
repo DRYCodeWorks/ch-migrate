@@ -17,7 +17,7 @@ from ch_migrate import ui
 from ch_migrate.access.applier import Step
 from ch_migrate.access.check import Checked
 from ch_migrate.access.live import LOCAL_STORAGE, LiveState, Patience, Reader, read_node
-from ch_migrate.access.planner import Change
+from ch_migrate.access.planner import Change, Plan
 from ch_migrate.access.server import address
 from ch_migrate.access.settings import ProjectSettings
 
@@ -74,6 +74,22 @@ def report_check(checked: Checked, *, best_effort: bool) -> None:
         ui.success(f"{who} holds every required grant of {role} ({checked.required}).")
 
 
+def report_problems(plan: Plan) -> None:
+    """Each best-effort grant that fell short, as a warning, then each of the plan's errors."""
+    for shortfall in plan.shortfalls:
+        ui.warn(str(shortfall))
+    for message in plan.errors:
+        ui.error(message)
+
+
+def report_pending(plan: Plan, where: str) -> None:
+    """Each change the plan still has pending, under `Still pending for <where>:`."""
+    if plan.pending:
+        ui.step(f"Still pending for {where}:")
+        for change in plan.pending:
+            print_change(change)
+
+
 def reader(client: Any, settings: ProjectSettings) -> Reader:
     """How a command reads the server, as `client`'s login (2.5).
 
@@ -114,7 +130,7 @@ def _say_fallback(reason: str, seconds: float) -> None:
 
 
 def _say_disagreement(replicas: tuple[str, ...], seconds: float) -> None:
-    names = ", ".join(replicas[:-1]) + f" and {replicas[-1]}" if len(replicas) > 1 else replicas[0]
+    names = ui.joined(replicas)
     ui.step(
         f"Replicas {names} still disagree after {seconds:g} s, so what the node connected to "
         "holds counts.",

@@ -409,9 +409,11 @@ class TestDependencyGraph:
         ]
         return graph
 
-    def test_topological_order(self):
+    def test_topological_order_is_deprecated_but_still_orders(self):
         graph = self._make_graph()
-        order = graph.topological_order()
+        with pytest.warns(FutureWarning, match="removed in 1.0") as caught:
+            order = graph.topological_order()
+        assert caught[0].filename == __file__  # the warning names the caller's line
         # Source tables should come before dependents
         assert order.index("events") < order.index("hourly_events")
         assert order.index("users") < order.index("dict_users")

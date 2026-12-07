@@ -334,34 +334,18 @@ class DestructiveChangeRule(LintRule):
         if severity == Severity.OFF:
             return []
 
-        results: list[LintResult] = []
-        file_path = kwargs.get("file_path")
-
-        for match in self._RE_DROP_TABLE.finditer(sql):
-            line = sql[: match.start()].count("\n") + 1
-            results.append(
-                LintResult(
-                    rule=self.name,
-                    message="DROP TABLE is destructive and irreversible",
-                    severity=severity,
-                    file=file_path,
-                    line=line,
-                )
+        drops = ((self._RE_DROP_TABLE, "DROP TABLE"), (self._RE_DROP_COLUMN, "DROP COLUMN"))
+        return [
+            LintResult(
+                rule=self.name,
+                message=f"{what} is destructive and irreversible",
+                severity=severity,
+                file=kwargs.get("file_path"),
+                line=_line_of(sql, match),
             )
-
-        for match in self._RE_DROP_COLUMN.finditer(sql):
-            line = sql[: match.start()].count("\n") + 1
-            results.append(
-                LintResult(
-                    rule=self.name,
-                    message="DROP COLUMN is destructive and irreversible",
-                    severity=severity,
-                    file=file_path,
-                    line=line,
-                )
-            )
-
-        return results
+            for pattern, what in drops
+            for match in pattern.finditer(sql)
+        ]
 
 
 class IdempotencyRule(LintRule):
@@ -436,24 +420,17 @@ class ReservedWordRule(LintRule):
         if severity == Severity.OFF:
             return []
 
-        results: list[LintResult] = []
-        file_path = kwargs.get("file_path")
-
-        for match in self._RE_COLUMN_DEF.finditer(sql):
-            col_name = match.group(1)
-            if col_name.lower() in _CH_RESERVED_WORDS:
-                line = sql[: match.start()].count("\n") + 1
-                results.append(
-                    LintResult(
-                        rule=self.name,
-                        message=f"Column '{col_name}' is a ClickHouse reserved word",
-                        severity=severity,
-                        file=file_path,
-                        line=line,
-                    )
-                )
-
-        return results
+        return [
+            LintResult(
+                rule=self.name,
+                message=f"Column '{match.group(1)}' is a ClickHouse reserved word",
+                severity=severity,
+                file=kwargs.get("file_path"),
+                line=_line_of(sql, match),
+            )
+            for match in self._RE_COLUMN_DEF.finditer(sql)
+            if match.group(1).lower() in _CH_RESERVED_WORDS
+        ]
 
 
 class MissingOnClusterRule(LintRule):
@@ -474,26 +451,22 @@ class MissingOnClusterRule(LintRule):
         if severity == Severity.OFF:
             return []
 
-        results: list[LintResult] = []
-        file_path = kwargs.get("file_path")
-
-        for match in self._RE_DDL.finditer(sql):
+        return [
+            LintResult(
+                rule=self.name,
+                message=f"{match.group(0).strip()} without ON CLUSTER or {{on_cluster}} placeholder",
+                severity=severity,
+                file=kwargs.get("file_path"),
+                line=_line_of(sql, match),
+            )
+            for match in self._RE_DDL.finditer(sql)
             # Check if ON CLUSTER or {on_cluster} appears nearby
-            rest = sql[match.end() : match.end() + 200]
-            if not re.search(r"(?:ON\s+CLUSTER|{on_cluster})", rest, re.IGNORECASE):
-                line = sql[: match.start()].count("\n") + 1
-                stmt_type = match.group(0).strip()
-                results.append(
-                    LintResult(
-                        rule=self.name,
-                        message=f"{stmt_type} without ON CLUSTER or {{on_cluster}} placeholder",
-                        severity=severity,
-                        file=file_path,
-                        line=line,
-                    )
-                )
-
-        return results
+            if not re.search(
+                r"(?:ON\s+CLUSTER|{on_cluster})",
+                sql[match.end() : match.end() + 200],
+                re.IGNORECASE,
+            )
+        ]
 
 
 # ---------------------------------------------------------------------------
@@ -542,7 +515,7 @@ class LargeTableMutationRule(LintRule):
                 if result.result_rows:
                     row_count = result.result_rows[0][0]
                     if row_count > threshold:
-                        line = sql[: match.start()].count("\n") + 1
+                        line = _line_of(sql, match)
                         results.append(
                             LintResult(
                                 rule=self.name,
@@ -598,33 +571,24 @@ class MVDependencyRule(LintRule):
         except Exception:
             return []
 
-        tables_to_check: list[tuple[str, re.Match[str]]] = []
-        for match in self._RE_DROP_TABLE.finditer(sql):
-            tables_to_check.append((match.group(2), match))
-        for match in self._RE_ALTER_TABLE.finditer(sql):
-            tables_to_check.append((match.group(2), match))
-
-        for table_name, match in tables_to_check:
+        for match in [*self._RE_DROP_TABLE.finditer(sql), *self._RE_ALTER_TABLE.finditer(sql)]:
+            table_name = match.group(2)
             affected = dep_graph.affected_by_drop(table_name)
-            if affected:
-                mv_names = [n.name for n in affected if n.obj_type == "materialized_view"]
-                dict_names = [n.name for n in affected if n.obj_type == "dictionary"]
-                if mv_names or dict_names:
-                    line = sql[: match.start()].count("\n") + 1
-                    deps = []
-                    if mv_names:
-                        deps.append(f"MVs: {', '.join(mv_names)}")
-                    if dict_names:
-                        deps.append(f"Dicts: {', '.join(dict_names)}")
-                    results.append(
-                        LintResult(
-                            rule=self.name,
-                            message=(f"'{table_name}' has dependent objects: {'; '.join(deps)}"),
-                            severity=severity,
-                            file=file_path,
-                            line=line,
-                        )
+            mv_names = [n.name for n in affected if n.obj_type == "materialized_view"]
+            dict_names = [n.name for n in affected if n.obj_type == "dictionary"]
+            deps = [f"MVs: {', '.join(mv_names)}"] if mv_names else []
+            if dict_names:
+                deps.append(f"Dicts: {', '.join(dict_names)}")
+            if deps:
+                results.append(
+                    LintResult(
+                        rule=self.name,
+                        message=f"'{table_name}' has dependent objects: {'; '.join(deps)}",
+                        severity=severity,
+                        file=file_path,
+                        line=_line_of(sql, match),
                     )
+                )
 
         return results
 
@@ -797,3 +761,8 @@ def _mv_origin(
             if error.mv_name is None or match.group(1) == error.mv_name:
                 return statement
     return candidates[0] if candidates else None
+
+
+def _line_of(sql: str, match: re.Match[str]) -> int:
+    """The line of `sql`, counted from 1, that `match` starts on."""
+    return sql[: match.start()].count("\n") + 1

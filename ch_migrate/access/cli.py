@@ -19,15 +19,17 @@ from ch_migrate.access.check import check_migration
 from ch_migrate.access.loader import ACCESS_FILE, Validation, validate_access
 from ch_migrate.access.model import AccessSpec
 from ch_migrate.access.planner import Plan, build_plan, wanted
-from ch_migrate.access.render import render_sql, users_that_must_exist
+from ch_migrate.access.render import PLACEHOLDER_NOTE, render_sql, users_that_must_exist
 from ch_migrate.access.report import (
     print_change,
     reader,
     report_check,
     report_node,
+    report_pending,
+    report_problems,
     report_step,
 )
-from ch_migrate.access.server import AccessError, connect_admin, connect_migration, hide_secrets
+from ch_migrate.access.server import connect_admin, connect_migration, stopped_reason
 from ch_migrate.access.settings import ProjectSettings, SettingsError, load_settings
 from ch_migrate.access.show import Showing, show_access
 
@@ -133,10 +135,8 @@ def _exit_2_on_failure(command: Callable[[], None]) -> None:
         raise
     except click.ClickException as error:
         error.show()
-    except AccessError as error:
-        ui.error(hide_secrets(str(error)))
     except Exception as error:
-        ui.error(hide_secrets(f"{type(error).__name__}: {error}"))
+        ui.error(stopped_reason(error))
     raise click.exceptions.Exit(INVALID)
 
 
@@ -193,10 +193,7 @@ def _applied(client: Any, work: applier.Work) -> int:
         outcome = applier.run(client, work, report_step)
         after = applier.replan(work, outcome) if outcome.wrote else work.plan
     except Exception as error:  # noqa: BLE001 - after a write, every error is exit 1
-        reason = (
-            str(error) if isinstance(error, AccessError) else f"{type(error).__name__}: {error}"
-        )
-        ui.error(f"`apply` stopped part-way: {hide_secrets(reason)}")
+        ui.error(f"`apply` stopped part-way: {stopped_reason(error)}")
         ui.hint("`ch-migrate access plan` shows what still differs.", stderr=True)
         return 1
     except KeyboardInterrupt:
@@ -229,18 +226,13 @@ def _settings_or_exit(environment: str) -> ProjectSettings:
 def _report_errors(result: Validation) -> NoReturn:
     for problem in result.errors:
         ui.error(str(problem))
-    count = len(result.errors)
-    ui.error(f"Invalid: {count} error{'' if count == 1 else 's'}.")
+    ui.error(f"Invalid: {ui.counted(len(result.errors), 'error')}.")
     raise click.exceptions.Exit(INVALID)
 
 
 def _sql_text(spec: AccessSpec) -> str:
     source = "legacy mode, as 0.8's `bootstrap`" if spec.legacy else ACCESS_FILE
-    header = [
-        f"-- Access for {spec.environment}, from {source}.",
-        "-- Replace each <secret:NAME> with that secret's value as a quoted string, such as",
-        "-- 'value', before running it. Left in place, it fails to parse.",
-    ]
+    header = [f"-- Access for {spec.environment}, from {source}.", *PLACEHOLDER_NOTE]
     existing = ", ".join(users_that_must_exist(spec))
     if existing:
         header.append(
@@ -254,7 +246,8 @@ def _report_valid(spec: AccessSpec, settings: ProjectSettings, *, stderr: bool) 
     if spec.legacy:
         ui.success(f"No {ACCESS_FILE}: legacy mode, where {migration}.", stderr=stderr)
         return
-    declared = f"{_count(spec.roles, 'role')} and {_count(spec.users, 'user')} declared"
+    roles, users = ui.counted(len(spec.roles), "role"), ui.counted(len(spec.users), "user")
+    declared = f"{roles} and {users} declared"
     ui.success(
         f"{ACCESS_FILE} is valid for {spec.environment}: {declared}; {migration}.", stderr=stderr
     )
@@ -272,7 +265,7 @@ def _report_plan(result: Plan, spec: AccessSpec) -> None:
         ui.warn(str(shortfall))
     count = len(result.pending)
     if count:
-        ui.step(f"{_changes(count)} pending for {spec.environment} ({_source(spec)}).")
+        ui.step(f"{ui.counted(count, 'change')} pending for {spec.environment} ({_source(spec)}).")
     else:
         ui.success(f"In sync for {spec.environment} ({_source(spec)}): nothing to change.")
 
@@ -280,30 +273,16 @@ def _report_plan(result: Plan, spec: AccessSpec) -> None:
 def _report_applied(work: applier.Work, outcome: applier.Outcome, after: Plan) -> None:
     """Best-effort warnings, then in sync, or what still differs and what failed."""
     spec = work.writing.spec
-    for shortfall in after.shortfalls:
-        ui.warn(str(shortfall))
-    for message in after.errors:
-        ui.error(message)
+    report_problems(after)
     where = f"{spec.environment} ({_source(spec)})"
-    applied = f"{_changes(outcome.counted)} applied"
+    applied = f"{ui.counted(outcome.counted, 'change')} applied"
     if not outcome.exit_code(after):
         ui.success(f"In sync for {where}: {applied}.")
         return
-    if after.pending:
-        ui.step(f"Still pending for {where}:")
-        for change in after.pending:
-            print_change(change)
+    report_pending(after, where)
     failed, skipped = len(outcome.failures), len(outcome.skipped)
     ui.error(f"Not in sync for {where}: {applied}, {failed} failed, {skipped} skipped.")
 
 
-def _count(entities: tuple[object, ...], noun: str) -> str:
-    return f"{len(entities)} {noun}" if len(entities) == 1 else f"{len(entities)} {noun}s"
-
-
 def _source(spec: AccessSpec) -> str:
     return "legacy mode, the migration role and user only" if spec.legacy else ACCESS_FILE
-
-
-def _changes(count: int) -> str:
-    return "1 change" if count == 1 else f"{count} changes"

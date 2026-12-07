@@ -142,16 +142,16 @@ def _start_migration(running: re.Match[str], progress: _Progress) -> None:
 
 
 def _report_success(environment: str, target: str, progress: _Progress) -> None:
-    noun = "migration" if progress.count == 1 else "migrations"
+    migrations = ui.counted(progress.count, "migration")
     if progress.direction == "upgrade" and progress.count == 0:
         ui.success(f"Nothing to apply; {environment} is up to date.")
     elif progress.direction == "upgrade":
         where = "at head" if target == "head" else f"at {target}"
-        ui.success(f"Applied {progress.count} {noun}; {environment} is {where}.")
+        ui.success(f"Applied {migrations}; {environment} is {where}.")
     elif progress.count == 0:
         ui.success("Nothing to revert.")
     else:
-        ui.success(f"Reverted {progress.count} {noun}.")
+        ui.success(f"Reverted {migrations}.")
 
 
 def _report_failure(environment: str, progress: _Progress, verbose: bool) -> None:

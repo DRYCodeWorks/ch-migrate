@@ -32,7 +32,6 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
 
-
 # ---------------------------------------------------------------------------
 # Data models
 # ---------------------------------------------------------------------------
@@ -74,6 +73,106 @@ class MVValidationError:
 
 
 # ---------------------------------------------------------------------------
+# Public API
+# ---------------------------------------------------------------------------
+
+
+def validate_mv_migrations(
+    versions_dir: Path,
+    *,
+    cutoff_date: str | None = None,
+) -> list[MVValidationError]:
+    """Validate all migrations with CREATE MATERIALIZED VIEW.
+
+    Checks that migrations creating MVs include MV_DECLARATIONS and that
+    the required companion grants exist in the migration batch (all .py files
+    in versions_dir).
+
+    Args:
+        versions_dir: Path to migrations/versions/ directory.
+        cutoff_date: Optional date string (YYYY-MM-DD or full timestamp).
+            Migrations with Create Date before this are exempt (grandfathering).
+
+    Returns:
+        List of validation errors. Empty list means all checks passed.
+    """
+    errors: list[MVValidationError] = []
+
+    # Read each file once: the batch holds every file's text and its SQL.
+    sql_by_path: dict[Path, str] = {}
+    batch_content_parts: list[str] = []
+    for path in sorted(versions_dir.glob("*.py")):
+        raw = path.read_text()
+        sql = sql_by_path[path] = _read_migration_sql_from_content(raw, path)
+        batch_content_parts.append(raw)
+        if sql:
+            batch_content_parts.append(sql)
+
+    batch_content = "\n".join(batch_content_parts)
+
+    # Pre-compute batch-level indexes for grant/policy checks
+    batch = _Batch(
+        grant_inserts=_find_grant_inserts(batch_content),
+        grant_selects=_find_grant_selects(batch_content),
+        row_policies=_find_row_policies(batch_content),
+        permissive_policies=_find_permissive_row_policies(batch_content),
+    )
+
+    # Validate each migration that creates an MV
+    for path, sql in sql_by_path.items():
+        if not sql or not _sql_has_create_mv(sql) or _exempt(path, cutoff_date):
+            continue
+
+        file_name = path.name
+
+        # Require MV_DECLARATIONS
+        declarations = _load_module_attribute(path, "MV_DECLARATIONS")
+        problem = _declarations_problem(declarations)
+        if problem:
+            errors.append(MVValidationError(file=file_name, message=problem))
+            continue
+
+        errors.extend(_declaration_errors(declarations, file_name, batch))
+
+    return errors
+
+
+# ---------------------------------------------------------------------------
+# Validation types
+# ---------------------------------------------------------------------------
+
+
+@dataclass(frozen=True)
+class _Needed:
+    """A privilege each of `users` needs on an MV's target table, and the grants found."""
+
+    privilege: str
+    users: list[str]
+    grants: list[tuple[str, str]]
+
+
+@dataclass(frozen=True)
+class _Batch:
+    """The grants and row policies written anywhere in the batch's migrations."""
+
+    grant_inserts: list[tuple[str, str]]
+    grant_selects: list[tuple[str, str]]
+    row_policies: list[tuple[str, str]]
+    permissive_policies: list[tuple[str, str]]
+
+
+def _exempt(path: Path, cutoff_date: str | None) -> bool:
+    """Whether a migration skips MV validation: created before the cutoff, or opted out."""
+    # Grandfathering: skip migrations before cutoff date
+    if cutoff_date:
+        create_date = _extract_create_date(path)
+        if create_date and create_date < cutoff_date:
+            return True
+    # Escape hatch
+    return _load_module_attribute(path, "skip_mv_validation") is True
+
+
+# ---------------------------------------------------------------------------
 # AST helpers
 # ---------------------------------------------------------------------------
 
@@ -89,15 +188,22 @@ def _load_module_attribute(path: Path, attr_name: str) -> Any:
     except (SyntaxError, ValueError):
         return None
 
-    for node in ast.iter_child_nodes(tree):
-        if isinstance(node, ast.Assign):
-            for target in node.targets:
-                if isinstance(target, ast.Name) and target.id == attr_name:
-                    try:
-                        return ast.literal_eval(node.value)
-                    except (ValueError, TypeError):
-                        return None
-    return None
+    # The first module-level `attr_name = ...`, chained targets included
+    value = next(
+        (
+            node.value
+            for node in ast.iter_child_nodes(tree)
+            if isinstance(node, ast.Assign)
+            and any(isinstance(t, ast.Name) and t.id == attr_name for t in node.targets)
+        ),
+        None,
+    )
+    if value is None:
+        return None
+    try:
+        return ast.literal_eval(value)
+    except (ValueError, TypeError):
+        return None
 
 
 def _extract_create_date(path: Path) -> str | None:
@@ -155,26 +261,13 @@ def _sql_has_create_mv(sql: str) -> bool:
     return bool(_RE_CREATE_MV.search(sql))
 
 
-def _parse_user_list(users_str: str) -> list[str]:
-    """Parse a comma-separated user list from a GRANT statement.
-
-    Handles backtick-quoted identifiers and strips whitespace.
-    """
-    return [u.strip().strip("`").lower() for u in users_str.split(",") if u.strip().strip("`")]
-
-
 def _find_grant_inserts(content: str) -> list[tuple[str, str]]:
     """Find all GRANT INSERT ON table TO user patterns.
 
     Returns list of (table_name, user_name) tuples, lowercased.
     Handles comma-separated user lists (e.g., TO user_a, user_b).
     """
-    results: list[tuple[str, str]] = []
-    for m in _RE_GRANT_INSERT.finditer(content):
-        table = m.group(1).lower()
-        for user in _parse_user_list(m.group(2)):
-            results.append((table, user))
-    return results
+    return _find_grants(_RE_GRANT_INSERT, content)
 
 
 def _find_grant_selects(content: str) -> list[tuple[str, str]]:
@@ -183,12 +276,24 @@ def _find_grant_selects(content: str) -> list[tuple[str, str]]:
     Returns list of (table_name, user_name) tuples, lowercased.
     Handles comma-separated user lists (e.g., TO user_a, user_b).
     """
-    results: list[tuple[str, str]] = []
-    for m in _RE_GRANT_SELECT.finditer(content):
-        table = m.group(1).lower()
-        for user in _parse_user_list(m.group(2)):
-            results.append((table, user))
-    return results
+    return _find_grants(_RE_GRANT_SELECT, content)
+
+
+def _find_grants(pattern: re.Pattern[str], content: str) -> list[tuple[str, str]]:
+    """(table, user) for each user of each grant `pattern` finds, lowercased."""
+    return [
+        (m.group(1).lower(), user)
+        for m in pattern.finditer(content)
+        for user in _parse_user_list(m.group(2))
+    ]
+
+
+def _parse_user_list(users_str: str) -> list[str]:
+    """Parse a comma-separated user list from a GRANT statement.
+
+    Handles backtick-quoted identifiers and strips whitespace.
+    """
+    return [u.strip().strip("`").lower() for u in users_str.split(",") if u.strip().strip("`")]
 
 
 def _find_row_policies(content: str) -> list[tuple[str, str]]:
@@ -240,18 +345,57 @@ def _read_migration_sql_from_content(content: str, path: Path) -> str:
     return "\n".join(sql_parts) if sql_parts else content
 
 
-def _read_migration_sql(path: Path) -> str:
-    """Extract SQL from op.execute() calls and read_sql()/run_sql() files.
-
-    Convenience wrapper that reads the file and delegates to
-    _read_migration_sql_from_content.
-    """
-    return _read_migration_sql_from_content(path.read_text(), path)
-
-
 # ---------------------------------------------------------------------------
 # Validation logic
 # ---------------------------------------------------------------------------
+
+
+def _declarations_problem(declarations: Any) -> str | None:
+    """What is wrong with a migration's MV_DECLARATIONS as a whole, or None."""
+    if declarations is None:
+        return (
+            "Migration creates a MATERIALIZED VIEW but is missing "
+            "MV_DECLARATIONS. Add MV_DECLARATIONS = [...] or "
+            "skip_mv_validation = True (with a comment explaining why)."
+        )
+    if not isinstance(declarations, list):
+        return "MV_DECLARATIONS must be a list of dicts."
+    if not declarations:
+        return "MV_DECLARATIONS is empty."
+    return None
+
+
+def _declaration_errors(
+    declarations: list[Any], file_name: str, batch: _Batch
+) -> list[MVValidationError]:
+    """Each MV_DECLARATIONS entry's problems, and the companion grants it lacks."""
+    errors: list[MVValidationError] = []
+    for decl_dict in declarations:
+        if not isinstance(decl_dict, dict):
+            message = "Each MV_DECLARATIONS entry must be a dict."
+            errors.append(MVValidationError(file=file_name, message=message))
+            continue
+
+        field_errors, decl = _validate_required_fields(decl_dict, file_name)
+        errors.extend(field_errors)
+        if decl is None:
+            continue
+
+        # Core check: GRANT INSERT on target for each inserting user
+        inserts = _Needed("INSERT", decl.inserting_users, batch.grant_inserts)
+        errors.extend(_missing_grants(inserts, decl, file_name))
+
+        # Optional checks (only if the declaration includes them)
+        if decl.select_users:
+            selects = _Needed("SELECT", decl.select_users, batch.grant_selects)
+            errors.extend(_missing_grants(selects, decl, file_name))
+
+        if decl.source_rls_users:
+            errors.extend(_check_source_rls(decl, batch.permissive_policies, file_name))
+
+        if decl.target_rls_policies:
+            errors.extend(_check_target_rls(decl, batch.row_policies, file_name))
+    return errors
 
 
 def _validate_required_fields(
@@ -289,50 +433,21 @@ def _validate_required_fields(
     return errors, MVDeclaration.from_dict(decl)
 
 
-def _check_grant_inserts(
-    decl: MVDeclaration,
-    grant_inserts: list[tuple[str, str]],
-    file_name: str,
+def _missing_grants(
+    needed: _Needed, decl: MVDeclaration, file_name: str
 ) -> list[MVValidationError]:
-    """Check GRANT INSERT ON target_table TO user for each inserting_user."""
-    errors: list[MVValidationError] = []
+    """An error for each user in `needed` that no grant found gives the privilege on the
+    MV's target table."""
     target = decl.target_table.lower()
-
-    for user in decl.inserting_users:
-        has_grant = any(table == target and u == user.lower() for table, u in grant_inserts)
-        if not has_grant:
-            errors.append(
-                MVValidationError(
-                    file=file_name,
-                    mv_name=decl.mv_name,
-                    message=(f"Missing: GRANT INSERT ON {{db}}.{decl.target_table} " f"TO {user}"),
-                )
-            )
-
-    return errors
-
-
-def _check_grant_selects(
-    decl: MVDeclaration,
-    grant_selects: list[tuple[str, str]],
-    file_name: str,
-) -> list[MVValidationError]:
-    """Check GRANT SELECT ON target_table TO user for each select_user."""
-    errors: list[MVValidationError] = []
-    target = decl.target_table.lower()
-
-    for user in decl.select_users:
-        has_grant = any(table == target and u == user.lower() for table, u in grant_selects)
-        if not has_grant:
-            errors.append(
-                MVValidationError(
-                    file=file_name,
-                    mv_name=decl.mv_name,
-                    message=(f"Missing: GRANT SELECT ON {{db}}.{decl.target_table} " f"TO {user}"),
-                )
-            )
-
-    return errors
+    return [
+        MVValidationError(
+            file=file_name,
+            mv_name=decl.mv_name,
+            message=f"Missing: GRANT {needed.privilege} ON {{db}}.{decl.target_table} TO {user}",
+        )
+        for user in needed.users
+        if not any(table == target and u == user.lower() for table, u in needed.grants)
+    ]
 
 
 def _check_source_rls(
@@ -388,138 +503,5 @@ def _check_target_rls(
                     ),
                 )
             )
-
-    return errors
-
-
-# ---------------------------------------------------------------------------
-# Public API
-# ---------------------------------------------------------------------------
-
-
-def validate_mv_migrations(
-    versions_dir: Path,
-    *,
-    cutoff_date: str | None = None,
-) -> list[MVValidationError]:
-    """Validate all migrations with CREATE MATERIALIZED VIEW.
-
-    Checks that migrations creating MVs include MV_DECLARATIONS and that
-    the required companion grants exist in the migration batch (all .py files
-    in versions_dir).
-
-    Args:
-        versions_dir: Path to migrations/versions/ directory.
-        cutoff_date: Optional date string (YYYY-MM-DD or full timestamp).
-            Migrations with Create Date before this are exempt (grandfathering).
-
-    Returns:
-        List of validation errors. Empty list means all checks passed.
-    """
-    errors: list[MVValidationError] = []
-    migration_files = sorted(versions_dir.glob("*.py"))
-
-    if not migration_files:
-        return errors
-
-    # Read each file once and cache results.
-    file_cache: dict[Path, tuple[str, str]] = {}  # path -> (raw_content, extracted_sql)
-    batch_content_parts: list[str] = []
-    for path in migration_files:
-        raw = path.read_text()
-        sql = _read_migration_sql_from_content(raw, path)
-        file_cache[path] = (raw, sql)
-        batch_content_parts.append(raw)
-        if sql:
-            batch_content_parts.append(sql)
-
-    batch_content = "\n".join(batch_content_parts)
-
-    # Pre-compute batch-level indexes for grant/policy checks
-    grant_inserts = _find_grant_inserts(batch_content)
-    grant_selects = _find_grant_selects(batch_content)
-    row_policies = _find_row_policies(batch_content)
-    permissive_policies = _find_permissive_row_policies(batch_content)
-
-    # Validate each migration that creates an MV
-    for path in migration_files:
-        _, sql = file_cache[path]
-        if not sql or not _sql_has_create_mv(sql):
-            continue
-
-        file_name = path.name
-
-        # Grandfathering: skip migrations before cutoff date
-        if cutoff_date:
-            create_date = _extract_create_date(path)
-            if create_date and create_date < cutoff_date:
-                continue
-
-        # Escape hatch
-        skip = _load_module_attribute(path, "skip_mv_validation")
-        if skip is True:
-            continue
-
-        # Require MV_DECLARATIONS
-        declarations = _load_module_attribute(path, "MV_DECLARATIONS")
-        if declarations is None:
-            errors.append(
-                MVValidationError(
-                    file=file_name,
-                    message=(
-                        "Migration creates a MATERIALIZED VIEW but is missing "
-                        "MV_DECLARATIONS. Add MV_DECLARATIONS = [...] or "
-                        "skip_mv_validation = True (with a comment explaining why)."
-                    ),
-                )
-            )
-            continue
-
-        if not isinstance(declarations, list):
-            errors.append(
-                MVValidationError(
-                    file=file_name,
-                    message="MV_DECLARATIONS must be a list of dicts.",
-                )
-            )
-            continue
-
-        if not declarations:
-            errors.append(
-                MVValidationError(
-                    file=file_name,
-                    message="MV_DECLARATIONS is empty.",
-                )
-            )
-            continue
-
-        # Validate each declaration
-        for decl_dict in declarations:
-            if not isinstance(decl_dict, dict):
-                errors.append(
-                    MVValidationError(
-                        file=file_name,
-                        message="Each MV_DECLARATIONS entry must be a dict.",
-                    )
-                )
-                continue
-
-            field_errors, decl = _validate_required_fields(decl_dict, file_name)
-            errors.extend(field_errors)
-            if decl is None:
-                continue
-
-            # Core check: GRANT INSERT on target for each inserting user
-            errors.extend(_check_grant_inserts(decl, grant_inserts, file_name))
-
-            # Optional checks (only if the declaration includes them)
-            if decl.select_users:
-                errors.extend(_check_grant_selects(decl, grant_selects, file_name))
-
-            if decl.source_rls_users:
-                errors.extend(_check_source_rls(decl, permissive_policies, file_name))
-
-            if decl.target_rls_policies:
-                errors.extend(_check_target_rls(decl, row_policies, file_name))
 
     return errors
