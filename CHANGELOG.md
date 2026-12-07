@@ -2,12 +2,20 @@
 
 Changes are recorded in [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) format.
 
-## [Unreleased]
+## [0.9.2]
+
+### Changed
+
+- Simpler internals with no change in behavior: dead private code removed, repeated logic shared and deeply nested functions split. Command output and exit codes are unchanged.
 
 ### Deprecated
 
 - **`ch_migrate.introspect.DependencyGraph.topological_order`.** Nothing in ch-migrate uses it. Calling it now emits a `FutureWarning`; it still returns the same order. It will be removed in 1.0.
 - **`ch_migrate.helpers.get_config_value`.** It only returned `os.environ.get(key)`, and nothing in ch-migrate uses it. Calling it now emits a `FutureWarning`; it still returns the value. Use `os.environ.get(key)` in its place; the helper will be removed in 1.0.
+
+### Removed
+
+- **`ch_migrate.access.live.read_live`.** It only wrapped `Reader(client).read(...)`; call that directly.
 
 ## [0.9.1]
 
